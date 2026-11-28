@@ -222,4 +222,34 @@ class AudioAndSearchTest {
             recorder.close()
         }
     }
+
+    @Test
+    fun mainPluginDeleteAndStopNeverCrashWhenClassLoaderAlreadyClosed() {
+        val ctx = com.xuncorp.spw.workshop.api.PluginContext(
+            pluginId = "com.saltktv.spw.ktv",
+            pluginVersion = "1.2.5",
+            pluginPath = ".",
+            spwVersion = "1.19.3",
+            spwChannel = com.xuncorp.spw.workshop.api.Channel.Steam
+        )
+        val mainCls = MainPlugin::class.java
+        val jarDir = mainCls.protectionDomain.codeSource.location
+        // Load MainPlugin in an isolated URLClassLoader, close it (simulating PF4J deletePlugin -> unloadPlugin
+        // closing PluginClassLoader BEFORE calling Plugin.delete()), then invoke stop() and delete() -> zero crash!
+        val parentFiltered = object : ClassLoader(this::class.java.classLoader) {
+            override fun loadClass(name: String, resolve: Boolean): Class<*> {
+                if (name.startsWith("com.saltktv.spw.ktv.")) {
+                    throw ClassNotFoundException(name)
+                }
+                return super.loadClass(name, resolve)
+            }
+        }
+        java.net.URLClassLoader(arrayOf(jarDir), parentFiltered).use { pluginLoader ->
+            val loadedPluginCls = Class.forName("com.saltktv.spw.ktv.MainPlugin", false, pluginLoader)
+            val inst = loadedPluginCls.getConstructor(com.xuncorp.spw.workshop.api.PluginContext::class.java).newInstance(ctx)
+            pluginLoader.close() // Simulate PF4J unloadPlugin closing PluginClassLoader before Plugin.delete()
+            loadedPluginCls.getMethod("stop").invoke(inst)
+            loadedPluginCls.getMethod("delete").invoke(inst)
+        }
+    }
 }

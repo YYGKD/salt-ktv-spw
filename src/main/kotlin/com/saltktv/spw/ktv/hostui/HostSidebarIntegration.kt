@@ -148,6 +148,7 @@ class HostSidebarIntegration(
     override fun close() {
         stopped.set(true)
         worker.shutdownNow()
+        if (handles.isEmpty()) return
         if (EventQueue.isDispatchThread()) {
             rollbackHandles()
         } else {

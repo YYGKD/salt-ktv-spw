@@ -45,11 +45,15 @@ class MainPlugin(
     private var configManager: ConfigManager? = null
     private val shortcutHandles = ArrayList<AutoCloseable>()
 
+    @Volatile
+    private var started = false
+
     private val configListener = Consumer<ConfigHelper> { config ->
         applyConfig(config)
     }
 
     override fun start() {
+        started = true
         val createdEngine = KtvEngine()
         val createdServer = LanKtvServer(createdEngine)
         val createdWindow = KtvStageWindow(createdEngine, createdServer)
@@ -107,16 +111,22 @@ class MainPlugin(
     }
 
     override fun stop() {
+        if (!started && engine == null && sidebarIntegration == null && stageWindow == null && lanServer == null && shortcutHandles.isEmpty()) {
+            return
+        }
+        started = false
         shortcutHandles.forEach { handle -> runCatching { handle.close() } }
         shortcutHandles.clear()
 
         runCatching { configManager?.removeConfigChangeListener(configListener) }
         configManager = null
 
-        PluginRuntime.sidebarIntegration = null
-        PluginRuntime.stageWindow = null
-        PluginRuntime.lanServer = null
-        PluginRuntime.engine = null
+        runCatching {
+            PluginRuntime.sidebarIntegration = null
+            PluginRuntime.stageWindow = null
+            PluginRuntime.lanServer = null
+            PluginRuntime.engine = null
+        }
 
         runCatching { sidebarIntegration?.close() }
         sidebarIntegration = null
@@ -132,7 +142,9 @@ class MainPlugin(
     }
 
     override fun delete() {
-        stop()
+        if (started || engine != null || sidebarIntegration != null || stageWindow != null || lanServer != null || shortcutHandles.isNotEmpty()) {
+            runCatching { stop() }
+        }
     }
 
     override fun update() {

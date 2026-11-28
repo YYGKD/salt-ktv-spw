@@ -80,7 +80,30 @@ class MainPlugin(
 
         createdEngine.initializeFromHost()
         createdSidebar.start()
-        WorkshopApi.ui.toast("SaltKTV 欢唱插件已就绪（左侧栏「KTV 欢唱」或 Ctrl+Alt+K）", WorkshopApi.Ui.ToastType.Success)
+        if (consumeFirstInstallToastFlag()) {
+            WorkshopApi.ui.toast("SaltKTV 欢唱插件已就绪（左侧栏「KTV 欢唱」或 Ctrl+Alt+K）", WorkshopApi.Ui.ToastType.Success)
+        }
+    }
+
+    private fun consumeFirstInstallToastFlag(): Boolean {
+        val stateCfg = runCatching { configManager?.getConfig("internal_state.json") }.getOrNull()
+        if (stateCfg != null) {
+            runCatching { stateCfg.reload() }
+            val shown = runCatching { stateCfg.get("first_install_notified", false) }.getOrDefault(false)
+            if (shown) return false
+            runCatching {
+                stateCfg.set("first_install_notified", true)
+                stateCfg.save()
+            }
+            return true
+        }
+        val marker = com.saltktv.spw.ktv.audio.MdxVocalSeparator.appDataRoot().resolve(".first_install_notified")
+        if (java.nio.file.Files.exists(marker)) return false
+        runCatching {
+            java.nio.file.Files.createDirectories(marker.parent)
+            java.nio.file.Files.writeString(marker, "1")
+        }
+        return true
     }
 
     override fun stop() {

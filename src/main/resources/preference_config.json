@@ -1,0 +1,86 @@
+{
+  "configs": [
+    {
+      "title": "SaltKTV 欢唱舞台",
+      "config": "config.json",
+      "preferences": [
+        {
+          "type": "button",
+          "title": "打开 KTV 欢唱舞台",
+          "summary": "打开独立 KTV 歌词大屏、点歌台与音效面板（快捷键 Ctrl+Alt+K）",
+          "arrow_type": "arrow",
+          "on_click": "com.saltktv.spw.ktv.MainPlugin.openKtvStage"
+        },
+        {
+          "key": "ui.centered_lyrics",
+          "type": "switch",
+          "title": "居中多行滚动歌词",
+          "summary": "开启后使用居中多行模式，关闭时使用经典 KTV 双行交错排版",
+          "default_value": false
+        },
+        {
+          "key": "ui.show_translation",
+          "type": "switch",
+          "title": "显示翻译与音译注音",
+          "summary": "在 KTV 歌词下方显示双语翻译和罗马音/粤拼注音",
+          "default_value": true
+        },
+        {
+          "key": "ui.open_picker_default",
+          "type": "switch",
+          "title": "默认展开右侧点歌台",
+          "summary": "打开舞台窗口时显示曲库点歌与已点歌单面板",
+          "default_value": true
+        },
+        {
+          "type": "button",
+          "title": "重新索引本地曲库",
+          "summary": "手动刷新曲库歌曲与拼音首字母点歌索引",
+          "arrow_type": "none",
+          "on_click": "com.saltktv.spw.ktv.MainPlugin.refreshLibraryIndex"
+        }
+      ]
+    },
+    {
+      "title": "消人声、麦克风与手机点歌",
+      "config": "config.json",
+      "preferences": [
+        {
+          "key": "audio.ai_preseparation",
+          "type": "switch",
+          "title": "AI 后台自动预分离伴奏",
+          "summary": "开启后按「当前曲目 → 已点歌单顺序」后台提前分离伴奏并缓存；关闭后仅在切伴奏/导唱时即时分离",
+          "default_value": true
+        },
+        {
+          "key": "mic.default_enabled",
+          "type": "switch",
+          "title": "自动开启麦克风评分",
+          "summary": "插件启动后自动采集麦克风输入并启用音准打分",
+          "default_value": false
+        },
+        {
+          "key": "mic.monitor_enabled",
+          "type": "switch",
+          "title": "启用麦克风人声耳返",
+          "summary": "监听麦克风演唱声音并采用 WASAPI 超低延迟直通输出（建议佩戴耳机使用）",
+          "default_value": false
+        },
+        {
+          "key": "lan.auto_start",
+          "type": "switch",
+          "title": "自动开启局域网手机点歌服务",
+          "summary": "启动插件后在局域网提供手机浏览器扫码点歌与遥控页面",
+          "default_value": false
+        },
+        {
+          "key": "lan.port",
+          "type": "edittext",
+          "title": "手机点歌服务端口",
+          "summary": "默认端口 18668，修改后重启或重新启用插件生效",
+          "default_value": "18668"
+        }
+      ]
+    }
+  ]
+}

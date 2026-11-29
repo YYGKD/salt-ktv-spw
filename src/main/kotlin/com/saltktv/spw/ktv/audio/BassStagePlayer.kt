@@ -704,6 +704,8 @@ class BassStagePlayer(
         }
     }
 
+    fun hasActiveStream(): Boolean = synchronized(lock) { activeChannel != 0 }
+
     fun isPlaying(): Boolean {
         val engine = bass ?: return false
         synchronized(lock) {

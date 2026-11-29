@@ -615,7 +615,7 @@ class KtvEngine : AutoCloseable {
                 it.copy(
                     isPlaying = false,
                     finishedScoreSummary = null,
-                    statusHint = "已点歌单已播完，可在点歌台点歌或切回跟唱模式"
+                    statusHint = "已点歌单已播完，可在点歌台继续点歌"
                 )
             }
         }
@@ -656,6 +656,19 @@ class KtvEngine : AutoCloseable {
                 stagePlayer.pause()
                 timeline.onIsPlayingChanged(false)
                 _uiState.update { it.copy(isPlaying = false) }
+            } else if (!stagePlayer.hasActiveStream() || stagePlayer.isEnded()) {
+                val active = state.activeTrack
+                if (active != null) {
+                    playSongInStageEngine(
+                        item = active,
+                        requestedBy = queueManager.current.value?.requestedBy ?: "继续演唱",
+                        startPosMs = 0L
+                    )
+                } else if (queueManager.queue.value.isNotEmpty()) {
+                    nextSong()
+                } else {
+                    _uiState.update { it.copy(isPlaying = false, statusHint = "请先在右侧点歌台点歌") }
+                }
             } else {
                 runCatching { WorkshopApi.playback.pause() }
                 stagePlayer.play()
@@ -667,10 +680,10 @@ class KtvEngine : AutoCloseable {
             val localPath = active?.path?.let { p -> runCatching { Path.of(p) }.getOrNull() }
             if (active != null && localPath != null && Files.isRegularFile(localPath) && stagePlayer.isAvailable) {
                 ensureStageHandoffIfNeeded()
+            } else if (queueManager.queue.value.isNotEmpty() && stagePlayer.isAvailable) {
+                nextSong()
             } else {
-                runCatching {
-                    if (state.isPlaying) WorkshopApi.playback.pause() else WorkshopApi.playback.play()
-                }
+                _uiState.update { it.copy(statusHint = "请先在右侧点歌台选择一首歌曲") }
             }
         }
     }

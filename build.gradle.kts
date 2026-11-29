@@ -13,7 +13,7 @@ plugins {
 }
 
 group = "com.saltktv.spw.ktv"
-version = "1.2.6"
+version = "1.2.7"
 
 java {
     sourceCompatibility = JavaVersion.VERSION_25

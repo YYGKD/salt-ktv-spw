@@ -421,7 +421,6 @@ fun KtvStageRoot(
                         onToggleTranslation = onToggleTranslation,
                         onTogglePicker = onTogglePicker,
                         onOpenQr = { onSetQrModal(true) },
-                        onSwitchFollow = { engine.switchToFollowSpw() },
                         onPopOutStandalone = onPopOutStandalone,
                         onDockEmbedded = onDockEmbedded,
                         onCloseEmbedded = onCloseEmbedded
@@ -549,7 +548,6 @@ private fun StageTopBar(
     onToggleTranslation: () -> Unit,
     onTogglePicker: () -> Unit,
     onOpenQr: () -> Unit,
-    onSwitchFollow: () -> Unit,
     onPopOutStandalone: (() -> Unit)?,
     onDockEmbedded: (() -> Unit)?,
     onCloseEmbedded: (() -> Unit)?
@@ -615,9 +613,6 @@ private fun StageTopBar(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            if (uiState.mode == KtvEngineMode.STAGE_ENGINE) {
-                KtvPillButton(label = "切回跟唱", onClick = onSwitchFollow)
-            }
             KtvPillButton(
                 label = if (centeredLyrics) "双行KTV" else "多行居中",
                 onClick = onToggleCentered
@@ -784,12 +779,12 @@ private fun StageControlDeck(
         }
 
         // Playback, Accompaniment, Pitch & Mic actions
-        Row(
+        FlowRow(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                 KtvPillButton(
                     label = if (uiState.isPlaying) "⏸ 暂停" else "▶ 播放",
                     active = true,
@@ -800,7 +795,7 @@ private fun StageControlDeck(
                 KtvPillButton(label = "⏭ 切歌", onClick = { engine.nextSong() })
             }
 
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                 val vocalLabel = when {
                     uiState.vocalVolume <= 0.03f && uiState.accompanimentMode == AccompanimentMode.PAIRED_INSTRUMENTAL -> "真伴奏"
                     uiState.vocalVolume <= 0.03f && uiState.accompanimentMode == AccompanimentMode.AI_SEPARATED -> "AI纯伴奏"
@@ -834,7 +829,7 @@ private fun StageControlDeck(
                 KtvPillButton(label = "升调 +1", onClick = { engine.shiftPitch(1f) })
             }
 
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                 KtvPillButton(
                     label = if (scoringState.enabled) "🎤 打分:${scoringState.totalScore}" else "🎤 开麦打分",
                     active = scoringState.enabled,

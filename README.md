@@ -1,4 +1,4 @@
-# SaltKTV 欢唱舞台 — Salt Player for Windows KTV 插件 (v1.2.6)
+# SaltKTV 欢唱舞台 — Salt Player for Windows KTV 插件 (v1.2.7)
 
 基于 [`Moriafly/spw-workshop-api`](https://github.com/Moriafly/spw-workshop-api) (`0.1.0-dev23`) 开发的 Salt Player for Windows 桌面端 KTV 插件（适配 SPW 1.19.0 ~ 1.19.3+）。
 
@@ -37,7 +37,7 @@
 
 - 开源仓库：[https://github.com/YYGKD/salt-ktv-spw](https://github.com/YYGKD/salt-ktv-spw)
 
-1. 在 SPW 中打开 **创意工坊 → 模组管理 → 导入模组**，选择 `build/libs/plugin-com.saltktv.spw.ktv-1.2.6.spmod`（或从 Steam 创意工坊 / GitHub Releases 获取）。
+1. 在 SPW 中打开 **创意工坊 → 模组管理 → 导入模组**，选择 `build/libs/plugin-com.saltktv.spw.ktv-1.2.7.spmod`（或从 Steam 创意工坊 / GitHub Releases 获取）。
 2. 启用插件并授权所需权限（升级更新后若新增了 `class-transform` 权限，请在弹窗中勾选确认后启用）。
 3. 构建命令（通过本地代理拉取依赖与内置模型，或去掉代理参数直接构建）：
 

@@ -7,9 +7,23 @@
         {
           "type": "button",
           "title": "打开 KTV 欢唱舞台",
-          "summary": "打开独立 KTV 歌词大屏、点歌台与音效面板（快捷键 Ctrl+Alt+K）",
+          "summary": "进入 KTV 歌词大屏、点歌台与音效面板（默认嵌入 SPW 主窗口，快捷键 Ctrl+Alt+K）",
           "arrow_type": "arrow",
           "on_click": "com.saltktv.spw.ktv.MainPlugin.openKtvStage"
+        },
+        {
+          "type": "button",
+          "title": "以独立窗口打开 KTV",
+          "summary": "直接弹出独立的 KTV 欢唱窗口（支持 F11 无边框全屏）",
+          "arrow_type": "arrow",
+          "on_click": "com.saltktv.spw.ktv.MainPlugin.openStandaloneKtvStage"
+        },
+        {
+          "key": "ui.prefer_standalone_window",
+          "type": "switch",
+          "title": "默认使用独立 KTV 窗口",
+          "summary": "开启后点击左侧栏「KTV 欢唱」或按 Ctrl+Alt+K 直接弹出独立窗口；关闭时优先嵌入 SPW 主窗口（仍可随时切换）",
+          "default_value": false
         },
         {
           "key": "ui.centered_lyrics",

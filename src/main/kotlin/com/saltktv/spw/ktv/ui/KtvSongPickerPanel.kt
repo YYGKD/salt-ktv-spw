@@ -44,6 +44,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.saltktv.spw.ktv.KtvEngine
@@ -74,6 +75,7 @@ fun KtvSongPickerPanel(
     orderFeedback: OrderFeedback?,
     preseparationState: PreseparationState,
     onClose: () -> Unit,
+    panelWidth: Dp = 430.dp,
     modifier: Modifier = Modifier
 ) {
     var activeTab by remember { mutableStateOf(PickerTab.LIBRARY) }
@@ -105,7 +107,7 @@ fun KtvSongPickerPanel(
 
     Box(
         modifier = modifier
-            .width(430.dp)
+            .width(panelWidth)
             .fillMaxHeight()
             .background(KtvColors.PanelSurface)
             .border(1.dp, KtvColors.CardBorder)

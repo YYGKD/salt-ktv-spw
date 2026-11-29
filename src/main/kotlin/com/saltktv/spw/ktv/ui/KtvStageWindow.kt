@@ -7,6 +7,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -32,6 +33,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.awt.ComposeWindow
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
@@ -43,7 +45,6 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.awt.ComposeWindow
 import com.saltktv.spw.ktv.KtvEngine
 import com.saltktv.spw.ktv.KtvEngineMode
 import com.saltktv.spw.ktv.KtvUiState
@@ -70,26 +71,50 @@ class KtvStageWindow(
     private var frame: ComposeWindow? = null
     private var fullscreen = false
     private val closed = AtomicBoolean(false)
+    private var suppressLeaveOnNextClose = false
 
-    private var showPickerState = mutableStateOf(true)
-    private var centeredLyricsState = mutableStateOf(false)
-    private var showTranslationState = mutableStateOf(true)
-    private var showQrModalState = mutableStateOf(false)
-    private var showTuningModalState = mutableStateOf(false)
+    @Volatile
+    var onRequestDockToEmbedded: (() -> Unit)? = null
+
+    @Volatile
+    var isEmbeddedAvailableProvider: () -> Boolean = { false }
+
+    var showPickerState = mutableStateOf(true)
+    var centeredLyricsState = mutableStateOf(false)
+    var showTranslationState = mutableStateOf(true)
+    var showQrModalState = mutableStateOf(false)
+    var showTuningModalState = mutableStateOf(false)
 
     private val keyDispatcher = KeyEventDispatcher { event ->
         val win = frame ?: return@KeyEventDispatcher false
-        if (!win.isActive || event.id != KeyEvent.KEY_PRESSED) return@KeyEventDispatcher false
+        if (!win.isActive) return@KeyEventDispatcher false
+        handleStageKeyEvent(
+            event = event,
+            isFullscreenActive = fullscreen,
+            onToggleFs = { toggleFullscreen() },
+            onExitEmbedded = null
+        )
+    }
+
+    fun handleStageKeyEvent(
+        event: KeyEvent,
+        isFullscreenActive: Boolean,
+        onToggleFs: () -> Unit,
+        onExitEmbedded: (() -> Unit)?
+    ): Boolean {
+        if (event.id != KeyEvent.KEY_PRESSED) return false
         val focusOwner = KeyboardFocusManager.getCurrentKeyboardFocusManager().focusOwner
         val typingInField = focusOwner != null && event.modifiersEx == 0 &&
             event.keyCode != KeyEvent.VK_ESCAPE && event.keyCode != KeyEvent.VK_F11
-        if (typingInField && showPickerState.value && (event.keyChar.isLetterOrDigit() || event.keyCode == KeyEvent.VK_SPACE || event.keyCode == KeyEvent.VK_BACK_SPACE)) {
-            return@KeyEventDispatcher false
+        if (typingInField && showPickerState.value &&
+            (event.keyChar.isLetterOrDigit() || event.keyCode == KeyEvent.VK_SPACE || event.keyCode == KeyEvent.VK_BACK_SPACE)
+        ) {
+            return false
         }
 
-        when (event.keyCode) {
+        return when (event.keyCode) {
             KeyEvent.VK_F11 -> {
-                toggleFullscreen()
+                onToggleFs()
                 true
             }
             KeyEvent.VK_ESCAPE -> {
@@ -97,8 +122,9 @@ class KtvStageWindow(
                     showQrModalState.value -> showQrModalState.value = false
                     showTuningModalState.value -> showTuningModalState.value = false
                     engine.uiState.value.finishedScoreSummary != null -> engine.dismissScoreSummary()
-                    fullscreen -> toggleFullscreen()
-                    else -> return@KeyEventDispatcher false
+                    onExitEmbedded != null -> onExitEmbedded()
+                    isFullscreenActive -> onToggleFs()
+                    else -> return false
                 }
                 true
             }
@@ -110,9 +136,34 @@ class KtvStageWindow(
         }
     }
 
-    fun open() {
+    fun isStandaloneOpen(): Boolean = frame?.isDisplayable == true
+
+    fun hasOpenModalOrScore(): Boolean =
+        showQrModalState.value || showTuningModalState.value || engine.uiState.value.finishedScoreSummary != null
+
+    fun dismissTopModalOrScore(): Boolean {
+        return when {
+            showQrModalState.value -> {
+                showQrModalState.value = false
+                true
+            }
+            showTuningModalState.value -> {
+                showTuningModalState.value = false
+                true
+            }
+            engine.uiState.value.finishedScoreSummary != null -> {
+                engine.dismissScoreSummary()
+                true
+            }
+            else -> false
+        }
+    }
+
+    fun open(enterKtvAudioMode: Boolean = true) {
         if (closed.get()) return
-        engine.onEnterKtvMode()
+        if (enterKtvAudioMode) {
+            engine.onEnterKtvMode()
+        }
         SwingUtilities.invokeLater {
             if (closed.get()) return@invokeLater
             val existing = frame
@@ -129,13 +180,57 @@ class KtvStageWindow(
         }
     }
 
+    /**
+     * Closes the standalone window during a handoff back to embedded mode without stopping audio/mic.
+     */
+    fun closeForEmbeddedHandoff() {
+        SwingUtilities.invokeLater {
+            val existing = frame ?: return@invokeLater
+            suppressLeaveOnNextClose = true
+            frame = null
+            KeyboardFocusManager.getCurrentKeyboardFocusManager().removeKeyEventDispatcher(keyDispatcher)
+            existing.dispose()
+        }
+    }
+
+    @Composable
+    fun EmbeddedStageContent(
+        isHostMaximized: Boolean,
+        onToggleHostMaximize: () -> Unit,
+        onPopOutStandalone: () -> Unit,
+        onCloseEmbedded: () -> Unit
+    ) {
+        KtvStageRoot(
+            engine = engine,
+            lanServer = lanServer,
+            isFullscreen = isHostMaximized,
+            isEmbeddedInHost = true,
+            showPicker = showPickerState.value,
+            onTogglePicker = { showPickerState.value = !showPickerState.value },
+            centeredLyrics = centeredLyricsState.value,
+            onToggleCenteredLyrics = { centeredLyricsState.value = !centeredLyricsState.value },
+            showTranslation = showTranslationState.value,
+            onToggleTranslation = { showTranslationState.value = !showTranslationState.value },
+            showQrModal = showQrModalState.value,
+            onSetQrModal = { showQrModalState.value = it },
+            showTuningModal = showTuningModalState.value,
+            onSetTuningModal = { showTuningModalState.value = it },
+            onToggleFullscreen = onToggleHostMaximize,
+            onPopOutStandalone = onPopOutStandalone,
+            onCloseEmbedded = onCloseEmbedded
+        )
+    }
+
     fun toggleFullscreen() {
         SwingUtilities.invokeLater {
             if (closed.get()) return@invokeLater
             fullscreen = !fullscreen
             val old = frame
             frame = null
-            old?.dispose()
+            if (old != null) {
+                suppressLeaveOnNextClose = true
+                old.dispose()
+            }
             createWindow(isFullscreen = fullscreen)
         }
     }
@@ -157,6 +252,11 @@ class KtvStageWindow(
         }
 
         win.setContent {
+            val dockCallback = if (isEmbeddedAvailableProvider()) {
+                { onRequestDockToEmbedded?.invoke() ?: Unit }
+            } else {
+                null
+            }
             KtvStageRoot(
                 engine = engine,
                 lanServer = lanServer,
@@ -172,16 +272,21 @@ class KtvStageWindow(
                 onSetQrModal = { showQrModalState.value = it },
                 showTuningModal = showTuningModalState.value,
                 onSetTuningModal = { showTuningModalState.value = it },
-                onToggleFullscreen = { toggleFullscreen() }
+                onToggleFullscreen = { toggleFullscreen() },
+                onDockEmbedded = dockCallback
             )
         }
 
         win.addWindowListener(object : WindowAdapter() {
             override fun windowClosed(e: WindowEvent?) {
+                val suppress = suppressLeaveOnNextClose
+                suppressLeaveOnNextClose = false
                 if (frame === win) {
                     frame = null
                     KeyboardFocusManager.getCurrentKeyboardFocusManager().removeKeyEventDispatcher(keyDispatcher)
-                    engine.onLeaveKtvMode()
+                    if (!suppress) {
+                        engine.onLeaveKtvMode()
+                    }
                 }
             }
         })
@@ -204,6 +309,7 @@ class KtvStageWindow(
         if (closed.compareAndSet(false, true)) {
             SwingUtilities.invokeLater {
                 KeyboardFocusManager.getCurrentKeyboardFocusManager().removeKeyEventDispatcher(keyDispatcher)
+                suppressLeaveOnNextClose = true
                 frame?.dispose()
                 frame = null
             }
@@ -228,6 +334,8 @@ fun KtvStageRoot(
     showTuningModal: Boolean,
     onSetTuningModal: (Boolean) -> Unit,
     onToggleFullscreen: () -> Unit,
+    onPopOutStandalone: (() -> Unit)? = null,
+    onDockEmbedded: (() -> Unit)? = null,
     onCloseEmbedded: (() -> Unit)? = null
 ) {
     val uiState by engine.uiState.collectAsState()
@@ -251,7 +359,7 @@ fun KtvStageRoot(
 
     val coverBitmap = rememberDecodedCover(uiState.coverBytes)
 
-    Box(
+    BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
             .background(
@@ -260,6 +368,8 @@ fun KtvStageRoot(
                 )
             )
     ) {
+        val pickerWidth = if (maxWidth < 1120.dp) 350.dp else 420.dp
+
         if (coverBitmap != null) {
             Image(
                 bitmap = coverBitmap,
@@ -288,65 +398,75 @@ fun KtvStageRoot(
             )
         }
 
-        Row(modifier = Modifier.fillMaxSize()) {
-            Column(modifier = Modifier.weight(1f).fillMaxHeight()) {
-                StageTopBar(
-                    uiState = uiState,
-                    coverBitmap = coverBitmap,
-                    nextQueuedTitle = queue.firstOrNull()?.item?.title,
-                    isFullscreen = isFullscreen,
-                    isEmbeddedInHost = isEmbeddedInHost,
-                    centeredLyrics = centeredLyrics,
-                    showTranslation = showTranslation,
-                    showPicker = showPicker,
-                    lanRunning = serverState.running,
-                    onToggleFullscreen = onToggleFullscreen,
-                    onToggleCentered = onToggleCenteredLyrics,
-                    onToggleTranslation = onToggleTranslation,
-                    onTogglePicker = onTogglePicker,
-                    onOpenQr = { onSetQrModal(true) },
-                    onSwitchFollow = { engine.switchToFollowSpw() },
-                    onCloseEmbedded = onCloseEmbedded
-                )
-
-                Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                    val refContour = if (scoringState.enabled) {
-                        engine.scorer.sampleReferenceContour(liveTimeMs - 1200L, liveTimeMs + 2800L)
-                    } else {
-                        emptyList()
-                    }
-                    key(uiState.activeTrack?.path) {
-                        KtvLyricsStage(
-                            lyrics = uiState.lyrics,
-                            positionMs = liveTimeMs,
-                            centeredMode = centeredLyrics,
-                            showTranslation = showTranslation,
-                            scoringState = scoringState,
-                            referenceContour = refContour
-                        )
-                    }
-                }
-
-                StageControlDeck(
-                    engine = engine,
-                    uiState = uiState,
-                    scoringState = scoringState,
-                    liveTimeMs = liveTimeMs,
-                    onOpenTuning = { onSetTuningModal(true) }
-                )
+        Column(modifier = Modifier.fillMaxSize()) {
+            // Reserve 38dp top caption strip for SPW's native PlatformCaptionBarHitTest drag/double-click zone
+            if (isEmbeddedInHost) {
+                EmbeddedCaptionDragStrip(isMaximized = isFullscreen)
             }
 
-            if (showPicker) {
-                KtvSongPickerPanel(
-                    engine = engine,
-                    libraryState = libraryState,
-                    queue = queue,
-                    history = history,
-                    activeTrackPath = uiState.activeTrack?.path,
-                    orderFeedback = uiState.orderFeedback,
-                    preseparationState = preseparationState,
-                    onClose = onTogglePicker
-                )
+            Row(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                Column(modifier = Modifier.weight(1f).fillMaxHeight()) {
+                    StageTopBar(
+                        uiState = uiState,
+                        coverBitmap = coverBitmap,
+                        nextQueuedTitle = queue.firstOrNull()?.item?.title,
+                        isFullscreen = isFullscreen,
+                        isEmbeddedInHost = isEmbeddedInHost,
+                        centeredLyrics = centeredLyrics,
+                        showTranslation = showTranslation,
+                        showPicker = showPicker,
+                        lanRunning = serverState.running,
+                        onToggleFullscreen = onToggleFullscreen,
+                        onToggleCentered = onToggleCenteredLyrics,
+                        onToggleTranslation = onToggleTranslation,
+                        onTogglePicker = onTogglePicker,
+                        onOpenQr = { onSetQrModal(true) },
+                        onSwitchFollow = { engine.switchToFollowSpw() },
+                        onPopOutStandalone = onPopOutStandalone,
+                        onDockEmbedded = onDockEmbedded,
+                        onCloseEmbedded = onCloseEmbedded
+                    )
+
+                    Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                        val refContour = if (scoringState.enabled) {
+                            engine.scorer.sampleReferenceContour(liveTimeMs - 1200L, liveTimeMs + 2800L)
+                        } else {
+                            emptyList()
+                        }
+                        key(uiState.activeTrack?.path) {
+                            KtvLyricsStage(
+                                lyrics = uiState.lyrics,
+                                positionMs = liveTimeMs,
+                                centeredMode = centeredLyrics,
+                                showTranslation = showTranslation,
+                                scoringState = scoringState,
+                                referenceContour = refContour
+                            )
+                        }
+                    }
+
+                    StageControlDeck(
+                        engine = engine,
+                        uiState = uiState,
+                        scoringState = scoringState,
+                        liveTimeMs = liveTimeMs,
+                        onOpenTuning = { onSetTuningModal(true) }
+                    )
+                }
+
+                if (showPicker) {
+                    KtvSongPickerPanel(
+                        engine = engine,
+                        libraryState = libraryState,
+                        queue = queue,
+                        history = history,
+                        activeTrackPath = uiState.activeTrack?.path,
+                        orderFeedback = uiState.orderFeedback,
+                        preseparationState = preseparationState,
+                        onClose = onTogglePicker,
+                        panelWidth = pickerWidth
+                    )
+                }
             }
         }
 
@@ -390,6 +510,28 @@ fun KtvStageRoot(
     }
 }
 
+@Composable
+private fun EmbeddedCaptionDragStrip(isMaximized: Boolean) {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(38.dp)
+            .background(Color(0x99040710))
+            .padding(horizontal = 18.dp)
+    ) {
+        KtvText(
+            text = if (isMaximized) {
+                "SaltKTV 欢唱舞台 · 已嵌入 SPW 主窗口（双击顶部还原窗口 · Esc 返回 SPW）"
+            } else {
+                "SaltKTV 欢唱舞台 · 拖动此处移动窗口 / 双击最大化 · Esc 返回 SPW"
+            },
+            fontSize = 11.sp,
+            color = KtvColors.TextMuted,
+            modifier = Modifier.align(Alignment.Center)
+        )
+    }
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun StageTopBar(
@@ -408,6 +550,8 @@ private fun StageTopBar(
     onTogglePicker: () -> Unit,
     onOpenQr: () -> Unit,
     onSwitchFollow: () -> Unit,
+    onPopOutStandalone: (() -> Unit)?,
+    onDockEmbedded: (() -> Unit)?,
     onCloseEmbedded: (() -> Unit)?
 ) {
     Row(
@@ -498,7 +642,12 @@ private fun StageTopBar(
                 onClick = onOpenQr
             )
             KtvPillButton(
-                label = if (isFullscreen) "退出全屏" else "全屏 F11",
+                label = when {
+                    isEmbeddedInHost && isFullscreen -> "还原窗口"
+                    isEmbeddedInHost -> "最大化 F11"
+                    isFullscreen -> "退出全屏"
+                    else -> "全屏 F11"
+                },
                 active = isFullscreen,
                 onClick = onToggleFullscreen
             )
@@ -508,8 +657,25 @@ private fun StageTopBar(
                 accent = KtvColors.NeonPink,
                 onClick = onTogglePicker
             )
+            if (isEmbeddedInHost && onPopOutStandalone != null) {
+                KtvPillButton(
+                    label = "独立窗口",
+                    accent = KtvColors.NeonBlue,
+                    onClick = onPopOutStandalone
+                )
+            } else if (!isEmbeddedInHost && onDockEmbedded != null) {
+                KtvPillButton(
+                    label = "嵌入主窗口",
+                    accent = KtvColors.NeonBlue,
+                    onClick = onDockEmbedded
+                )
+            }
             if (isEmbeddedInHost && onCloseEmbedded != null) {
-                KtvPillButton(label = "返回 SPW", onClick = onCloseEmbedded)
+                KtvPillButton(
+                    label = "返回 SPW",
+                    accent = KtvColors.NeonPink,
+                    onClick = onCloseEmbedded
+                )
             }
         }
     }

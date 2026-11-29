@@ -58,7 +58,8 @@ class MainPlugin(
         val createdServer = LanKtvServer(createdEngine)
         val createdWindow = KtvStageWindow(createdEngine, createdServer)
         val createdSidebar = HostSidebarIntegration(
-            onOpenKtvWindow = { createdWindow.open() },
+            engine = createdEngine,
+            stageWindow = createdWindow,
             onStatusReported = { status -> createdEngine.updateSidebarStatus(status) }
         )
 
@@ -72,7 +73,7 @@ class MainPlugin(
         PluginRuntime.stageWindow = createdWindow
         PluginRuntime.sidebarIntegration = createdSidebar
 
-        registerShortcuts(createdEngine, createdWindow)
+        registerShortcuts(createdEngine, createdSidebar)
 
         runCatching {
             val mgr = WorkshopApi.manager.createConfigManager()
@@ -151,7 +152,7 @@ class MainPlugin(
         WorkshopApi.ui.toast("SaltKTV 欢唱插件已更新", WorkshopApi.Ui.ToastType.Success)
     }
 
-    private fun registerShortcuts(eng: KtvEngine, win: KtvStageWindow) {
+    private fun registerShortcuts(eng: KtvEngine, sidebar: HostSidebarIntegration) {
         if (!WorkshopApi.manager.isPermissionGranted(PluginPermission.KEY_BINDINGS)) return
         val kbm = WorkshopApi.manager.keyBindingManager
         val specs = listOf(
@@ -160,7 +161,7 @@ class MainPlugin(
                 title = "打开 KTV 欢唱舞台",
                 shortcut = ActionShortcut(KeyEvent.VK_K, ActionShortcut.CONTROL or ActionShortcut.ALT),
                 hasGlobal = true
-            ) { win.open() },
+            ) { sidebar.openKtv() },
             ShortcutSpec(
                 id = "ktv-toggle-vocal",
                 title = "切换 KTV 原唱/伴奏",
@@ -216,7 +217,9 @@ class MainPlugin(
         val centered = config.get("ui.centered_lyrics", false)
         val showTrans = config.get("ui.show_translation", true)
         val openPicker = config.get("ui.open_picker_default", true)
+        val preferStandalone = config.get("ui.prefer_standalone_window", false)
         win.applyConfigDefaults(centered, showTrans, openPicker)
+        sidebarIntegration?.preferStandaloneWindow = preferStandalone
 
         val aiPresep = config.get("audio.ai_preseparation", true)
         eng.setAiPreseparationEnabled(aiPresep)
@@ -246,11 +249,24 @@ class MainPlugin(
         @JvmStatic
         @JvmName("openKtvStage")
         fun openKtvStage() {
+            val sidebar = PluginRuntime.sidebarIntegration
             val win = PluginRuntime.stageWindow
-            if (win != null) {
-                win.open()
-            } else {
-                WorkshopApi.ui.toast("请先启用 SaltKTV 插件", WorkshopApi.Ui.ToastType.Warning)
+            when {
+                sidebar != null -> sidebar.openKtv()
+                win != null -> win.open()
+                else -> WorkshopApi.ui.toast("请先启用 SaltKTV 插件", WorkshopApi.Ui.ToastType.Warning)
+            }
+        }
+
+        @JvmStatic
+        @JvmName("openStandaloneKtvStage")
+        fun openStandaloneKtvStage() {
+            val sidebar = PluginRuntime.sidebarIntegration
+            val win = PluginRuntime.stageWindow
+            when {
+                sidebar != null -> sidebar.switchEmbeddedToStandalone()
+                win != null -> win.open()
+                else -> WorkshopApi.ui.toast("请先启用 SaltKTV 插件", WorkshopApi.Ui.ToastType.Warning)
             }
         }
 

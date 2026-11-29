@@ -75,12 +75,19 @@ class MdxAndHostIntegrationTest {
         assertNotNull(targets.sidebar)
         assertEquals(11, targets.sidebar.control.parameters.size)
         assertTrue(targets.sidebar.routeGetter.returnDescriptor.contains("ScreenRoute"))
+        val emb = targets.embedded
+        assertNotNull("Expected embedded SPW UI targets to be discovered", emb)
+        emb!!
 
-        // Verify AppConfig reflection methods & sidebar entry target against real SPW archive
+        // Verify AppConfig reflection methods & fullscreenButton$delegate against real SPW archive
         java.net.URLClassLoader(arrayOf(spwJar.toUri().toURL()), this::class.java.classLoader).use { loader ->
             val appConfigCls = Class.forName("com.xuncorp.voxzen.util.AppConfig", false, loader)
             assertEquals(Float::class.javaPrimitiveType, appConfigCls.getMethod("getVolume").returnType)
             assertEquals(String::class.java, appConfigCls.getMethod("getAudioOutputDeviceId").returnType)
+            val fsDelegate = appConfigCls.getDeclaredField("windowFullScreenButton\$delegate").apply { trySetAccessible() }.get(null)
+            assertNotNull(fsDelegate)
+            val stateObj = fsDelegate.javaClass.getDeclaredField("state").apply { trySetAccessible() }.get(fsDelegate)
+            assertTrue(stateObj is androidx.compose.runtime.MutableState<*>)
         }
 
         java.net.URLClassLoader(arrayOf(spwJar.toUri().toURL()), ClassLoader.getPlatformClassLoader()).use { spwLoader ->
@@ -93,15 +100,42 @@ class MdxAndHostIntegrationTest {
                 String::class.java,
                 List::class.java
             ).apply { trySetAccessible() }
-            assertNotNull(
-                resolveComposable.invoke(
-                    resolverInst,
-                    targets.sidebar.entry.target.className,
-                    targets.sidebar.entry.target.name,
-                    targets.sidebar.entry.callerClassName,
-                    targets.sidebar.entry.target.parameters.dropLast(2)
-                )
+
+            val composableSites = listOf(
+                targets.sidebar.entry,
+                emb.mainSurfaceSite,
+                emb.miniPlayerSite,
+                emb.miniSurfaceGlassSite,
+                emb.mainTitleBarSite,
+                emb.captionFrameSite
             )
+            for (site in composableSites) {
+                assertNotNull(
+                    "SPW hook resolver failed on ${site.target.className}.${site.target.name} in ${site.callerClassName}",
+                    resolveComposable.invoke(
+                        resolverInst,
+                        site.target.className,
+                        site.target.name,
+                        site.callerClassName,
+                        site.target.beforeComposerParameters
+                    )
+                )
+            }
+
+            // Verify reflective targets for playbackChromeAppearance + backdropEffectsEnabled + captionHitTest
+            val chromeMt = java.lang.invoke.MethodType.fromMethodDescriptorString(emb.playbackChromeMethod.descriptor, spwLoader)
+            val chromeMethod = Class.forName(emb.playbackChromeMethod.className, false, spwLoader)
+                .getDeclaredMethod(emb.playbackChromeMethod.name, *chromeMt.parameterArray())
+            assertNotNull(chromeMethod)
+
+            val backdropField = Class.forName(emb.backdropEffectsField.className, false, spwLoader)
+                .getDeclaredField(emb.backdropEffectsField.name)
+            assertEquals(Boolean::class.javaPrimitiveType, backdropField.type)
+
+            val hitTestMt = java.lang.invoke.MethodType.fromMethodDescriptorString(emb.captionHitTest.descriptor, spwLoader)
+            val hitTestMethod = Class.forName(emb.captionHitTest.className, false, spwLoader)
+                .getDeclaredMethod(emb.captionHitTest.name, *hitTestMt.parameterArray())
+            assertNotNull(hitTestMethod)
         }
     }
 }

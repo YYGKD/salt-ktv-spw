@@ -1,12 +1,14 @@
-# SaltKTV 欢唱舞台 — Salt Player for Windows KTV 插件 (v1.2.5)
+# SaltKTV 欢唱舞台 — Salt Player for Windows KTV 插件 (v1.2.6)
 
 基于 [`Moriafly/spw-workshop-api`](https://github.com/Moriafly/spw-workshop-api) (`0.1.0-dev23`) 开发的 Salt Player for Windows 桌面端 KTV 插件（适配 SPW 1.19.0 ~ 1.19.3+）。
 
 ## 核心功能
 
-1. **原客户端左侧栏原生入口（点击弹出独立 KTV 舞台窗口）**
-   - 通过 JDK 25 `ClassFile` 结构化字节码发现，在 Salt Player 原生左侧导航栏（“音乐库”下方）嵌入 **「KTV 欢唱」** 原生条目；不改动 SPW 主界面、底部迷你播放器或导航栈，彻底杜绝遮挡与按键异常。
-   - **进入 KTV 自动联动**：点击「KTV 欢唱」或按 `Ctrl + Alt + K` 立即弹出独立 KTV 舞台窗口（支持 `F11` 全屏），自动暂停 SPW 原播放并同步 SPW 当前播放器音量到 KTV 主音量；关闭舞台窗口自动暂停 KTV 播放。
+1. **SPW 主窗口无缝内嵌 + 保留独立窗口（随时双向互切）**
+   - 通过 JDK 25 `ClassFile` 结构化字节码发现与 `@Metadata` 语义定位，在 Salt Player 原生左侧导航栏（“音乐库”下方）嵌入 **「KTV 欢唱」** 原生条目。
+   - **主窗口内嵌模式（默认）**：点击「KTV 欢唱」或按 `Ctrl + Alt + K` 直接在 SPW 主窗口内展开全屏质感 KTV 舞台，并同步精准隐藏底部迷你播放器内容、毛玻璃底托、背板透镜及顶栏冗余控件（保留原生顶部 `38dp` 拖拽与双击最大化热区）；按 `Esc` 或点击「返回 SPW」一帧内完整无损还原 SPW 全部按键与原界面。
+   - **独立窗口模式（完整保留）**：可随时点击顶栏 **「独立窗口」** 从主窗口弹出独立 KTV 窗口（支持 `F11` 无边框真全屏），或在设置中开启“默认使用独立 KTV 窗口”；独立窗口内亦可一键 **「嵌入主窗口」**，切窗过程保持当前演唱进度与点歌队列连续不断。
+   - **自动联动**：进入 KTV 自动暂停 SPW 原播放并同步音量；关闭舞台返回 SPW 时自动暂停 KTV 并关闭耳返。
 2. **内置 AI 人声/伴奏分离模型（`UVR-MDX-NET-Inst_HQ_3.onnx`）与温和 CPU 调度**
    - 插件内直接集成裁剪后的 Windows x64 **ONNX Runtime 1.22.0** 与 **`UVR-MDX-NET-Inst_HQ_3.onnx`**（无需额外安装 Python 或下载模型，导入即用）。
    - 限制 ONNX Runtime 推理线程数（2~4 核）并关闭自旋等待、降低后台调度优先级与分段礼让休眠，避免分离时吃满 CPU 占用。
@@ -35,7 +37,7 @@
 
 - 开源仓库：[https://github.com/YYGKD/salt-ktv-spw](https://github.com/YYGKD/salt-ktv-spw)
 
-1. 在 SPW 中打开 **创意工坊 → 模组管理 → 导入模组**，选择 `build/libs/plugin-com.saltktv.spw.ktv-1.2.5.spmod`（或从 Steam 创意工坊 / GitHub Releases 获取）。
+1. 在 SPW 中打开 **创意工坊 → 模组管理 → 导入模组**，选择 `build/libs/plugin-com.saltktv.spw.ktv-1.2.6.spmod`（或从 Steam 创意工坊 / GitHub Releases 获取）。
 2. 启用插件并授权所需权限（升级更新后若新增了 `class-transform` 权限，请在弹窗中勾选确认后启用）。
 3. 构建命令（通过本地代理拉取依赖与内置模型，或去掉代理参数直接构建）：
 

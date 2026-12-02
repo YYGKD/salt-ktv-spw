@@ -12,13 +12,16 @@ import com.xuncorp.spw.workshop.api.UnstableSpwWorkshopApi
 import com.xuncorp.spw.workshop.api.WorkshopApi
 import com.xuncorp.spw.workshop.api.config.ConfigHelper
 import com.xuncorp.spw.workshop.api.config.ConfigManager
+import com.saltktv.spw.ktv.audio.AccompanimentMode
 import com.saltktv.spw.ktv.hostui.HostSidebarIntegration
 import com.saltktv.spw.ktv.remote.LanKtvServer
 import com.saltktv.spw.ktv.ui.KtvStageWindow
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import java.awt.event.KeyEvent
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.function.Consumer
+import javax.swing.SwingUtilities
 
 internal object PluginRuntime {
     @Volatile
@@ -44,6 +47,8 @@ class MainPlugin(
     private var sidebarIntegration: HostSidebarIntegration? = null
     private var configManager: ConfigManager? = null
     private val shortcutHandles = ArrayList<AutoCloseable>()
+    private val isWritingConfig = AtomicBoolean(false)
+    private val configWriteLock = Any()
 
     @Volatile
     private var started = false
@@ -62,6 +67,13 @@ class MainPlugin(
             stageWindow = createdWindow,
             onStatusReported = { status -> createdEngine.updateSidebarStatus(status) }
         )
+
+        createdWindow.onUiDefaultsChanged = { centered, showTrans, openPicker ->
+            persistUiConfig(centered, showTrans, openPicker)
+        }
+        createdEngine.onAiPreseparationUserChanged = { enabled ->
+            persistAiPresepConfig(enabled)
+        }
 
         engine = createdEngine
         lanServer = createdServer
@@ -122,6 +134,9 @@ class MainPlugin(
         runCatching { configManager?.removeConfigChangeListener(configListener) }
         configManager = null
 
+        stageWindow?.onUiDefaultsChanged = null
+        engine?.onAiPreseparationUserChanged = null
+
         runCatching {
             PluginRuntime.sidebarIntegration = null
             PluginRuntime.stageWindow = null
@@ -169,7 +184,12 @@ class MainPlugin(
                 hasGlobal = true
             ) {
                 val mode = eng.toggleVocalMode()
-                WorkshopApi.ui.toast("KTV：${mode.name}", WorkshopApi.Ui.ToastType.Success)
+                val modeLabel = when (mode) {
+                    AccompanimentMode.ORIGINAL -> "原唱"
+                    AccompanimentMode.PAIRED_INSTRUMENTAL -> "同目录真伴奏"
+                    AccompanimentMode.AI_SEPARATED -> "AI 纯净伴奏"
+                }
+                WorkshopApi.ui.toast("KTV：$modeLabel", WorkshopApi.Ui.ToastType.Success)
             },
             ShortcutSpec(
                 id = "ktv-pitch-up",
@@ -208,21 +228,62 @@ class MainPlugin(
         }
     }
 
+    private fun persistUiConfig(centered: Boolean, showTrans: Boolean, openPicker: Boolean) {
+        val mgr = configManager ?: return
+        synchronized(configWriteLock) {
+            isWritingConfig.set(true)
+            try {
+                runCatching {
+                    val cfg = mgr.getConfig()
+                    cfg.set("ui.centered_lyrics", centered)
+                    cfg.set("ui.show_translation", showTrans)
+                    cfg.set("ui.open_picker_default", openPicker)
+                    cfg.save()
+                }
+            } finally {
+                isWritingConfig.set(false)
+            }
+        }
+    }
+
+    private fun persistAiPresepConfig(enabled: Boolean) {
+        val mgr = configManager ?: return
+        synchronized(configWriteLock) {
+            isWritingConfig.set(true)
+            try {
+                runCatching {
+                    val cfg = mgr.getConfig()
+                    cfg.set("audio.ai_preseparation", enabled)
+                    cfg.save()
+                }
+            } finally {
+                isWritingConfig.set(false)
+            }
+        }
+    }
+
     private fun applyConfig(config: ConfigHelper) {
+        if (isWritingConfig.get()) return
         val eng = engine ?: return
         val win = stageWindow ?: return
         val srv = lanServer ?: return
 
         runCatching { config.reload() }
+        if (isWritingConfig.get()) return
+
         val centered = config.get("ui.centered_lyrics", false)
         val showTrans = config.get("ui.show_translation", true)
         val openPicker = config.get("ui.open_picker_default", true)
         val preferStandalone = config.get("ui.prefer_standalone_window", false)
-        win.applyConfigDefaults(centered, showTrans, openPicker)
+        SwingUtilities.invokeLater {
+            if (stageWindow === win) {
+                win.applyConfigDefaults(centered, showTrans, openPicker)
+            }
+        }
         sidebarIntegration?.preferStandaloneWindow = preferStandalone
 
         val aiPresep = config.get("audio.ai_preseparation", true)
-        eng.setAiPreseparationEnabled(aiPresep)
+        eng.setAiPreseparationEnabled(aiPresep, fromUser = false)
 
         val micDefault = config.get("mic.default_enabled", false)
         val monitorDefault = config.get("mic.monitor_enabled", false)
@@ -230,6 +291,7 @@ class MainPlugin(
 
         val autoLan = config.get("lan.auto_start", false)
         val port = config.get("lan.port", "18668").trim().toIntOrNull()?.coerceIn(1024, 65535) ?: 18668
+        srv.setConfiguredPort(port)
         if (autoLan && !srv.state.value.running) {
             eng.scope.launch(Dispatchers.IO) {
                 srv.start(port)

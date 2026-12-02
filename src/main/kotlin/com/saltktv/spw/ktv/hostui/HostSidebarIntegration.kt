@@ -41,6 +41,10 @@ import java.awt.Frame
 import java.awt.KeyEventDispatcher
 import java.awt.KeyboardFocusManager
 import java.awt.Window
+import java.awt.event.ComponentAdapter
+import java.awt.event.ComponentEvent
+import java.awt.event.WindowAdapter
+import java.awt.event.WindowEvent
 import java.awt.event.WindowStateListener
 import java.lang.invoke.MethodType
 import java.lang.reflect.Field
@@ -69,8 +73,12 @@ class HostSidebarIntegration(
     private val worker = Executors.newSingleThreadExecutor { r ->
         Thread(r, "SaltKTV-HostUiDiscovery").apply { isDaemon = true }
     }
+    private val handlesLock = Any()
     private val handles = ArrayList<HookHandle>()
     private val keyDispatcherInstalled = AtomicBoolean(false)
+
+    @Volatile
+    private var glassHook: NativeGlassHook? = null
 
     val embeddedActive: MutableState<Boolean> = mutableStateOf(false)
     private val isHostMaximizedState: MutableState<Boolean> = mutableStateOf(false)
@@ -88,6 +96,28 @@ class HostSidebarIntegration(
         isHostMaximizedState.value = (e.newState and Frame.MAXIMIZED_BOTH) != 0
     }
 
+    private val hostComponentListener = object : ComponentAdapter() {
+        override fun componentHidden(e: ComponentEvent?) {
+            if (embeddedActive.value) {
+                leaveEmbedded(leaveKtvAudio = true)
+            }
+        }
+    }
+
+    private val hostWindowListener = object : WindowAdapter() {
+        override fun windowClosing(e: WindowEvent?) {
+            if (embeddedActive.value) {
+                leaveEmbedded(leaveKtvAudio = true)
+            }
+        }
+
+        override fun windowClosed(e: WindowEvent?) {
+            if (embeddedActive.value) {
+                leaveEmbedded(leaveKtvAudio = true)
+            }
+        }
+    }
+
     @Volatile
     private var fullscreenButtonState: MutableState<Boolean>? = null
 
@@ -96,9 +126,10 @@ class HostSidebarIntegration(
 
     private val hostKeyDispatcher = KeyEventDispatcher { event ->
         if (!embeddedActive.value) return@KeyEventDispatcher false
-        val targetHost = hostWindow ?: findHostComposeFrame()?.also { hostWindow = it } ?: return@KeyEventDispatcher false
-        val sourceWin = (event.component as? Window) ?: SwingUtilities.getWindowAncestor(event.component)
-        if (sourceWin != targetHost && !targetHost.isActive) return@KeyEventDispatcher false
+        val targetHost = hostWindow ?: findHostComposeFrame()?.also { attachHostWindow(it) } ?: return@KeyEventDispatcher false
+        val sourceWin = event.component?.let { (it as? Window) ?: SwingUtilities.getWindowAncestor(it) }
+        if (sourceWin != null && sourceWin != targetHost) return@KeyEventDispatcher false
+        if (sourceWin == null && !targetHost.isActive) return@KeyEventDispatcher false
 
         stageWindow.handleStageKeyEvent(
             event = event,
@@ -185,14 +216,7 @@ class HostSidebarIntegration(
                 engine.onEnterKtvMode()
             }
             val frame = findHostComposeFrame()
-            if (hostWindow !== frame) {
-                hostWindow?.removeWindowStateListener(hostStateListener)
-                frame?.addWindowStateListener(hostStateListener)
-            }
-            hostWindow = frame
-            if (frame != null) {
-                isHostMaximizedState.value = (frame.extendedState and Frame.MAXIMIZED_BOTH) != 0
-            }
+            attachHostWindow(frame)
             fullscreenButtonState?.let { fs ->
                 wasFullscreenButtonVisible = fs.value
                 fs.value = false
@@ -209,17 +233,47 @@ class HostSidebarIntegration(
         runOnEdt {
             val wasActive = embeddedActive.value
             embeddedActive.value = false
+            glassHook?.restoreAll()
             if (keyDispatcherInstalled.compareAndSet(true, false)) {
                 KeyboardFocusManager.getCurrentKeyboardFocusManager().removeKeyEventDispatcher(hostKeyDispatcher)
             }
             if (wasActive) {
                 fullscreenButtonState?.let { fs -> fs.value = wasFullscreenButtonVisible }
             }
-            hostWindow?.removeWindowStateListener(hostStateListener)
-            hostWindow = null
+            detachHostWindow()
             if (leaveKtvAudio && wasActive) {
                 engine.onLeaveKtvMode()
             }
+        }
+    }
+
+    private fun attachHostWindow(frame: JFrame?) {
+        val previous = hostWindow
+        if (previous !== frame) {
+            if (previous != null) {
+                previous.removeWindowStateListener(hostStateListener)
+                previous.removeComponentListener(hostComponentListener)
+                previous.removeWindowListener(hostWindowListener)
+            }
+            if (frame != null) {
+                frame.addWindowStateListener(hostStateListener)
+                frame.addComponentListener(hostComponentListener)
+                frame.addWindowListener(hostWindowListener)
+            }
+            hostWindow = frame
+        }
+        if (frame != null) {
+            isHostMaximizedState.value = (frame.extendedState and Frame.MAXIMIZED_BOTH) != 0
+        }
+    }
+
+    private fun detachHostWindow() {
+        val previous = hostWindow
+        if (previous != null) {
+            previous.removeWindowStateListener(hostStateListener)
+            previous.removeComponentListener(hostComponentListener)
+            previous.removeWindowListener(hostWindowListener)
+            hostWindow = null
         }
     }
 
@@ -237,7 +291,9 @@ class HostSidebarIntegration(
 
     private fun toggleHostMaximized() {
         runOnEdt {
-            val frame = hostWindow ?: findHostComposeFrame()?.also { hostWindow = it } ?: return@runOnEdt
+            val frame = hostWindow ?: findHostComposeFrame()?.also {
+                if (embeddedActive.value) attachHostWindow(it)
+            } ?: return@runOnEdt
             val cur = frame.extendedState
             val nowMax = (cur and Frame.MAXIMIZED_BOTH) != 0
             frame.extendedState = if (nowMax) {
@@ -250,7 +306,9 @@ class HostSidebarIntegration(
     }
 
     private fun bringHostFrameToFront() {
-        val frame = hostWindow ?: findHostComposeFrame()?.also { hostWindow = it } ?: return
+        val frame = hostWindow ?: findHostComposeFrame()?.also {
+            if (embeddedActive.value) attachHostWindow(it)
+        } ?: return
         if ((frame.extendedState and Frame.ICONIFIED) != 0) {
             frame.extendedState = frame.extendedState and Frame.ICONIFIED.inv()
         }
@@ -275,12 +333,12 @@ class HostSidebarIntegration(
     }
 
     private fun installHooks(bridge: PreparedBridge) {
-        if (!WorkshopApi.manager.isPermissionGranted(PluginPermission.CLASS_TRANSFORM)) return
+        if (stopped.get() || !WorkshopApi.manager.isPermissionGranted(PluginPermission.CLASS_TRANSFORM)) return
         val registrar = WorkshopApi.hookRegistrar
 
         // 1. Always inject "KTV 欢唱" right below "音乐库" in SPW's left sidebar
         val entrySite = bridge.targets.sidebar.entry
-        handles += registrar.afterComposable(
+        val sidebarHandle = registrar.afterComposable(
             className = entrySite.target.className,
             methodName = entrySite.target.name,
             inClass = entrySite.callerClassName,
@@ -292,11 +350,11 @@ class HostSidebarIntegration(
                     val item = call.getArgument(0) ?: return
                     val routeName = bridge.routeGetter.invoke(item)?.javaClass?.name ?: return
                     if (routeName == "com.xuncorp.voxzen.ui.navigation.ScreenRoute\$MusicLibrary") {
-                        val style = bridge.sidebarStyleLocal.current
-                        val iconTint = remember(style) {
-                            bridge.sidebarIconColor(style, active = false)
-                        }
                         val isSelected = embeddedActive.value
+                        val style = bridge.sidebarStyleLocal.current
+                        val iconTint = remember(style, isSelected) {
+                            bridge.sidebarIconColor(style, active = isSelected)
+                        }
                         val modifier = Modifier
                             .semantics {
                                 contentDescription = "KTV 欢唱"
@@ -326,6 +384,18 @@ class HostSidebarIntegration(
                 }
             }
         )
+        val retainedSidebar = synchronized(handlesLock) {
+            if (stopped.get()) {
+                false
+            } else {
+                handles += sidebarHandle
+                true
+            }
+        }
+        if (!retainedSidebar) {
+            runCatching { sidebarHandle.close() }
+            return
+        }
 
         // 2. Embedded MainSurface overlay + clean spw-immersive-playback hiding hooks
         val emb = bridge.embedded ?: return
@@ -377,11 +447,12 @@ class HostSidebarIntegration(
             )
 
             // Turn off outer playback chrome backdrop lens flag while embedded
+            val createdGlassHook = NativeGlassHook(embeddedActive, emb.backdropField)
             embHandles += registrar.hookMethod(
                 className = emb.targets.playbackChromeMethod.className,
                 methodName = emb.targets.playbackChromeMethod.name,
                 parameterTypes = emb.targets.playbackChromeMethod.parameters,
-                callback = NativeGlassHook(embeddedActive, emb.backdropField)
+                callback = createdGlassHook
             )
 
             // Hide SPW MainTitleBar controls while keeping native PlatformCaptionBarHitTest window dragging
@@ -404,11 +475,25 @@ class HostSidebarIntegration(
                 content = NativeControlHook(embeddedActive, emb.themeMethod)
             )
 
-            handles.addAll(embHandles)
-            embeddedHooksReady = true
+            val retainedEmbedded = synchronized(handlesLock) {
+                if (stopped.get()) {
+                    false
+                } else {
+                    glassHook = createdGlassHook
+                    handles.addAll(embHandles)
+                    embeddedHooksReady = true
+                    true
+                }
+            }
+            if (!retainedEmbedded) {
+                embHandles.asReversed().forEach { h -> runCatching { h.close() } }
+                createdGlassHook.restoreAll()
+            }
         }.onFailure {
             embHandles.asReversed().forEach { h -> runCatching { h.close() } }
-            embeddedHooksReady = false
+            synchronized(handlesLock) {
+                embeddedHooksReady = false
+            }
         }
     }
 
@@ -421,34 +506,44 @@ class HostSidebarIntegration(
     }
 
     private fun rollbackHandles() {
-        handles.asReversed().forEach { h -> runCatching { h.close() } }
-        handles.clear()
-        embeddedHooksReady = false
+        val snapshot = synchronized(handlesLock) {
+            val copy = handles.toList()
+            handles.clear()
+            embeddedHooksReady = false
+            copy
+        }
+        snapshot.asReversed().forEach { h -> runCatching { h.close() } }
+        glassHook?.restoreAll()
+        glassHook = null
     }
 
     private fun cleanupOnEdt() {
         val wasActive = embeddedActive.value
         embeddedActive.value = false
+        glassHook?.restoreAll()
         if (keyDispatcherInstalled.compareAndSet(true, false)) {
             KeyboardFocusManager.getCurrentKeyboardFocusManager().removeKeyEventDispatcher(hostKeyDispatcher)
         }
         if (wasActive) {
             fullscreenButtonState?.let { fs -> fs.value = wasFullscreenButtonVisible }
         }
-        hostWindow?.removeWindowStateListener(hostStateListener)
-        hostWindow = null
+        detachHostWindow()
         rollbackHandles()
     }
 
     override fun close() {
         stopped.set(true)
         worker.shutdownNow()
-        if (handles.isEmpty() && !embeddedActive.value && !keyDispatcherInstalled.get()) return
+        val hasHandles = synchronized(handlesLock) { handles.isNotEmpty() }
+        if (!hasHandles && !embeddedActive.value && !keyDispatcherInstalled.get() && hostWindow == null) return
         if (EventQueue.isDispatchThread()) {
             cleanupOnEdt()
         } else {
             runCatching { EventQueue.invokeAndWait { cleanupOnEdt() } }
-                .onFailure { EventQueue.invokeLater { cleanupOnEdt() } }
+                .onFailure {
+                    rollbackHandles()
+                    EventQueue.invokeLater { cleanupOnEdt() }
+                }
         }
     }
 

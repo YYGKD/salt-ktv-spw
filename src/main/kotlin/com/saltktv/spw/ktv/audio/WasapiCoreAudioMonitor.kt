@@ -21,6 +21,7 @@ import kotlin.concurrent.thread
  */
 internal class WasapiCoreAudioMonitor private constructor(
     private val endpointId: String?,
+    private val onDeviceLost: (() -> Unit)?,
     private val sampleSupplier: (MemorySegment, Int, Int) -> Unit
 ) : AutoCloseable {
 
@@ -38,6 +39,9 @@ internal class WasapiCoreAudioMonitor private constructor(
 
     private val running = AtomicBoolean(false)
     private var renderThread: Thread? = null
+    private val eventLock = Any()
+    @Volatile
+    private var activeEventHandle: MemorySegment = MemorySegment.NULL
 
     fun start(): Boolean {
         val ready = java.util.concurrent.CompletableFuture<Boolean>()
@@ -66,7 +70,8 @@ internal class WasapiCoreAudioMonitor private constructor(
             try {
                 runCatching {
                     val curThread = api.getCurrentThread.invokeExact() as MemorySegment
-                    api.setThreadPriority.invokeExact(curThread, 15) // THREAD_PRIORITY_TIME_CRITICAL
+                    @Suppress("UNUSED_VARIABLE")
+                    val ignored = api.setThreadPriority.invokeExact(curThread, 15) as Int // THREAD_PRIORITY_TIME_CRITICAL
                 }
 
                 val hrCom = api.coInitializeEx.invokeExact(MemorySegment.NULL, 0) as Int
@@ -149,6 +154,9 @@ internal class WasapiCoreAudioMonitor private constructor(
                     ready.complete(false)
                     return
                 }
+                synchronized(eventLock) {
+                    activeEventHandle = hEvent
+                }
                 if (comCallPtr(api, audioClient, 13, hEvent) < 0) { // SetEventHandle
                     ready.complete(false)
                     return
@@ -164,13 +172,22 @@ internal class WasapiCoreAudioMonitor private constructor(
                 val pData = arena.allocate(ValueLayout.ADDRESS)
                 val pPadding = arena.allocate(ValueLayout.JAVA_INT)
 
-                // Pre-fill initial silent/empty buffer then start
-                if (comGetBuffer(api, renderClient, totalBufFrames, pData) >= 0) {
+                // Query device period and pre-fill only 1 period with silence before Start()
+                val pDefPeriod = arena.allocate(ValueLayout.JAVA_LONG)
+                val pMinPeriod = arena.allocate(ValueLayout.JAVA_LONG)
+                val periodFrames = if (comCallPtrPtr(api, audioClient, 9, pDefPeriod, pMinPeriod) >= 0) { // GetDevicePeriod
+                    val hns = pDefPeriod.get(ValueLayout.JAVA_LONG, 0L)
+                    ((hns * rate) / 10_000_000L).toInt().coerceIn(1, totalBufFrames)
+                } else {
+                    (rate / 100).coerceIn(1, totalBufFrames)
+                }
+                val preFillFrames = minOf(periodFrames, totalBufFrames)
+                if (comGetBuffer(api, renderClient, preFillFrames, pData) >= 0) {
                     val dataPtr = pData.get(ValueLayout.ADDRESS, 0L)
                     if (dataPtr.address() != 0L) {
-                        dataPtr.reinterpret(totalBufFrames.toLong() * chans * 4L).fill(0)
+                        dataPtr.reinterpret(preFillFrames.toLong() * chans * 4L).fill(0)
                     }
-                    comReleaseBuffer(api, renderClient, totalBufFrames, 0)
+                    comReleaseBuffer(api, renderClient, preFillFrames, 0)
                 }
 
                 if (comCallNoArg(api, audioClient, 10) < 0) { // Start
@@ -179,39 +196,83 @@ internal class WasapiCoreAudioMonitor private constructor(
                 }
                 ready.complete(true)
 
+                var deviceLost = false
                 while (running.get()) {
                     val waitRes = api.waitForSingleObject.invokeExact(hEvent, 120) as Int
                     if (!running.get()) break
-                    if (waitRes != 0 && waitRes != 0x102) break
-                    if (comCallPtr(api, audioClient, 6, pPadding) < 0) continue // GetCurrentPadding
+                    if (waitRes != 0 && waitRes != 0x102) {
+                        deviceLost = true
+                        break
+                    }
+                    val hrPad = comCallPtr(api, audioClient, 6, pPadding) // GetCurrentPadding
+                    if (hrPad < 0) {
+                        deviceLost = true
+                        break
+                    }
                     val padding = pPadding.get(ValueLayout.JAVA_INT, 0L)
                     val avail = totalBufFrames - padding
                     if (avail <= 0) continue
-                    if (comGetBuffer(api, renderClient, avail, pData) >= 0) {
-                        val dataPtr = pData.get(ValueLayout.ADDRESS, 0L)
-                        if (dataPtr.address() != 0L) {
-                            sampleSupplier(dataPtr, avail, chans)
-                        }
-                        comReleaseBuffer(api, renderClient, avail, 0)
+                    val hrGet = comGetBuffer(api, renderClient, avail, pData)
+                    if (hrGet < 0) {
+                        deviceLost = true
+                        break
+                    }
+                    val dataPtr = pData.get(ValueLayout.ADDRESS, 0L)
+                    if (dataPtr.address() != 0L) {
+                        sampleSupplier(dataPtr, avail, chans)
+                    }
+                    val hrRel = comReleaseBuffer(api, renderClient, avail, 0)
+                    if (hrRel < 0) {
+                        deviceLost = true
+                        break
                     }
                 }
                 runCatching { comCallNoArg(api, audioClient, 11) } // Stop
+                if (deviceLost && running.get()) {
+                    onDeviceLost?.let { cb ->
+                        thread(isDaemon = true, name = "SaltKTV-CoreAudioLost") {
+                            runCatching { cb() }
+                        }
+                    }
+                }
             } catch (_: Throwable) {
                 if (!ready.isDone) ready.complete(false)
             } finally {
-                if (hEvent.address() != 0L) runCatching { api.closeHandle.invokeExact(hEvent) }
-                if (mixFormatPtr.address() != 0L) runCatching { api.coTaskMemFree.invokeExact(mixFormatPtr) }
+                synchronized(eventLock) {
+                    activeEventHandle = MemorySegment.NULL
+                }
+                if (hEvent.address() != 0L) runCatching {
+                    @Suppress("UNUSED_VARIABLE")
+                    val closed = api.closeHandle.invokeExact(hEvent) as Int
+                }
+                if (mixFormatPtr.address() != 0L) runCatching {
+                    api.coTaskMemFree.invokeExact(mixFormatPtr)
+                    Unit
+                }
                 releaseCom(api, renderClient)
                 releaseCom(api, audioClient)
                 releaseCom(api, device)
                 releaseCom(api, enumerator)
-                if (comInited) runCatching { api.coUninitialize.invokeExact() }
+                if (comInited) runCatching {
+                    api.coUninitialize.invokeExact()
+                    Unit
+                }
             }
         }
     }
 
     override fun close() {
         running.set(false)
+        synchronized(eventLock) {
+            val ev = activeEventHandle
+            if (ev.address() != 0L) {
+                runCatching {
+                    val handle = Api.getOrNull()?.setEvent ?: return@runCatching
+                    @Suppress("UNUSED_VARIABLE")
+                    val signaled = handle.invokeExact(ev) as Int
+                }
+            }
+        }
         renderThread?.join(400L)
         renderThread = null
     }
@@ -267,6 +328,7 @@ internal class WasapiCoreAudioMonitor private constructor(
         val coCreateInstance: MethodHandle,
         val coTaskMemFree: MethodHandle,
         val createEventW: MethodHandle,
+        val setEvent: MethodHandle,
         val waitForSingleObject: MethodHandle,
         val closeHandle: MethodHandle,
         val getCurrentThread: MethodHandle,
@@ -288,6 +350,7 @@ internal class WasapiCoreAudioMonitor private constructor(
             @Volatile
             private var cached: Api? = null
 
+            @Synchronized
             fun getOrNull(): Api? {
                 cached?.let { return it }
                 return runCatching {
@@ -317,6 +380,10 @@ internal class WasapiCoreAudioMonitor private constructor(
                                 ValueLayout.ADDRESS,
                                 ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.ADDRESS
                             )
+                        ),
+                        setEvent = bind(
+                            kernel32, "SetEvent",
+                            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS)
                         ),
                         waitForSingleObject = bind(
                             kernel32, "WaitForSingleObject",
@@ -395,9 +462,10 @@ internal class WasapiCoreAudioMonitor private constructor(
     companion object {
         fun tryStart(
             endpointId: String?,
+            onDeviceLost: (() -> Unit)? = null,
             sampleSupplier: (MemorySegment, Int, Int) -> Unit
         ): WasapiCoreAudioMonitor? {
-            val mon = WasapiCoreAudioMonitor(endpointId, sampleSupplier)
+            val mon = WasapiCoreAudioMonitor(endpointId, onDeviceLost, sampleSupplier)
             return if (mon.start()) mon else {
                 mon.close()
                 null

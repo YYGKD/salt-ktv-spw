@@ -6,13 +6,17 @@ import ai.onnxruntime.OrtSession
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.DataInputStream
-import java.io.DataOutputStream
+import java.io.EOFException
+import java.nio.ByteBuffer
 import java.nio.FloatBuffer
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.attribute.FileTime
 import java.security.MessageDigest
 import java.util.Collections
 import java.util.HexFormat
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.zip.Deflater
 import java.util.zip.DeflaterOutputStream
 import java.util.zip.InflaterInputStream
@@ -77,52 +81,63 @@ class MdxVocalSeparator private constructor(
         blockIndex: Int,
         origInterleaved: ShortArray,
         instInterleaved: ShortArray,
-        totalFrames: Int
+        totalFrames: Int,
+        prevBlockReady: Boolean = (blockIndex > 0),
+        nextBlockReady: Boolean = false
     ) {
-        val blockStartFrame = blockIndex * BLOCK_STRIDE
-        if (blockStartFrame >= totalFrames) return
+        synchronized(inferLock) {
+            if (closed) return
+            val blockStartFrame = blockIndex * BLOCK_STRIDE
+            if (blockStartFrame >= totalFrames) return
 
-        // Input window starts TRIM samples before the valid region so edge artifacts fall in TRIM
-        val windowStart = blockStartFrame - TRIM
-        for (i in 0 until CHUNK_SAMPLES) {
-            val srcFrame = windowStart + i
-            if (srcFrame in 0 until totalFrames) {
-                val idx = srcFrame * 2
-                inLeft[i] = origInterleaved[idx] / 32768f
-                inRight[i] = origInterleaved[idx + 1] / 32768f
-            } else {
-                inLeft[i] = 0f
-                inRight[i] = 0f
+            // Input window starts TRIM samples before the valid region so edge artifacts fall in TRIM
+            val windowStart = blockStartFrame - TRIM
+            for (i in 0 until CHUNK_SAMPLES) {
+                val srcFrame = windowStart + i
+                if (srcFrame in 0 until totalFrames) {
+                    val idx = srcFrame * 2
+                    inLeft[i] = origInterleaved[idx] / 32768f
+                    inRight[i] = origInterleaved[idx + 1] / 32768f
+                } else {
+                    inLeft[i] = 0f
+                    inRight[i] = 0f
+                }
             }
-        }
 
-        separateChunk(inLeft, inRight, outLeft, outRight)
-        if (closed) return
+            separateChunk(inLeft, inRight, outLeft, outRight)
+            if (closed) return
 
-        val validStart = TRIM
-        val validEnd = CHUNK_SAMPLES - TRIM
-        val validCount = validEnd - validStart
-        val maxWrite = minOf(validCount, totalFrames - blockStartFrame)
+            val validStart = TRIM
+            val validEnd = CHUNK_SAMPLES - TRIM
+            val validCount = validEnd - validStart
+            val maxWrite = minOf(validCount, totalFrames - blockStartFrame)
 
-        for (k in 0 until maxWrite) {
-            val outFrame = blockStartFrame + k
-            val srcIdx = validStart + k
-            val lFloat = outLeft[srcIdx]
-            val rFloat = outRight[srcIdx]
+            for (k in 0 until maxWrite) {
+                val outFrame = blockStartFrame + k
+                val srcIdx = validStart + k
+                val lFloat = outLeft[srcIdx]
+                val rFloat = outRight[srcIdx]
 
-            val dstIdx = outFrame * 2
-            val newL = (lFloat * 32767f).roundToInt().coerceIn(-32768, 32767)
-            val newR = (rFloat * 32767f).roundToInt().coerceIn(-32768, 32767)
+                val dstIdx = outFrame * 2
+                val newL = (lFloat * 32767f).roundToInt().coerceIn(-32768, 32767)
+                val newR = (rFloat * 32767f).roundToInt().coerceIn(-32768, 32767)
 
-            if (blockIndex > 0 && k < CROSSFADE_SAMPLES) {
-                val alpha = k.toFloat() / CROSSFADE_SAMPLES.toFloat()
-                val prevL = instInterleaved[dstIdx].toInt()
-                val prevR = instInterleaved[dstIdx + 1].toInt()
-                instInterleaved[dstIdx] = (prevL * (1f - alpha) + newL * alpha).roundToInt().coerceIn(-32768, 32767).toShort()
-                instInterleaved[dstIdx + 1] = (prevR * (1f - alpha) + newR * alpha).roundToInt().coerceIn(-32768, 32767).toShort()
-            } else {
-                instInterleaved[dstIdx] = newL.toShort()
-                instInterleaved[dstIdx + 1] = newR.toShort()
+                if (blockIndex > 0 && prevBlockReady && k < CROSSFADE_SAMPLES) {
+                    val alpha = k.toFloat() / CROSSFADE_SAMPLES.toFloat()
+                    val prevL = instInterleaved[dstIdx].toInt()
+                    val prevR = instInterleaved[dstIdx + 1].toInt()
+                    instInterleaved[dstIdx] = (prevL * (1f - alpha) + newL * alpha).roundToInt().coerceIn(-32768, 32767).toShort()
+                    instInterleaved[dstIdx + 1] = (prevR * (1f - alpha) + newR * alpha).roundToInt().coerceIn(-32768, 32767).toShort()
+                } else if (nextBlockReady && k >= BLOCK_STRIDE && k < BLOCK_STRIDE + CROSSFADE_SAMPLES) {
+                    val alpha = (k - BLOCK_STRIDE).toFloat() / CROSSFADE_SAMPLES.toFloat()
+                    val nextL = instInterleaved[dstIdx].toInt()
+                    val nextR = instInterleaved[dstIdx + 1].toInt()
+                    instInterleaved[dstIdx] = (newL * (1f - alpha) + nextL * alpha).roundToInt().coerceIn(-32768, 32767).toShort()
+                    instInterleaved[dstIdx + 1] = (newR * (1f - alpha) + nextR * alpha).roundToInt().coerceIn(-32768, 32767).toShort()
+                } else {
+                    instInterleaved[dstIdx] = newL.toShort()
+                    instInterleaved[dstIdx + 1] = newR.toShort()
+                }
             }
         }
     }
@@ -149,6 +164,8 @@ class MdxVocalSeparator private constructor(
 
         private const val MODEL_RESOURCE = "/models/UVR-MDX-NET-Inst_HQ_3.onnx"
         private const val MODEL_FILENAME = "UVR-MDX-NET-Inst_HQ_3.onnx"
+        private const val STEM_MAGIC = 0x4B545631 // "KTV1"
+        private val activeTempFiles = ConcurrentHashMap.newKeySet<Path>()
 
         fun blockCountFor(totalFrames: Int): Int {
             if (totalFrames <= 0) return 0
@@ -168,15 +185,15 @@ class MdxVocalSeparator private constructor(
         fun createOrNull(): Result<MdxVocalSeparator> = runCatching {
             val modelPath = ensureModelExtracted()
             val env = OrtEnvironment.getEnvironment()
-            val opts = OrtSession.SessionOptions().apply {
+            val session = OrtSession.SessionOptions().use { opts ->
                 val cores = (Runtime.getRuntime().availableProcessors() / 3).coerceIn(2, 4)
-                setIntraOpNumThreads(cores)
-                setInterOpNumThreads(1)
-                setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-                runCatching { addConfigEntry("session.intra_op.allow_spinning", "0") }
-                runCatching { addConfigEntry("session.inter_op.allow_spinning", "0") }
+                opts.setIntraOpNumThreads(cores)
+                opts.setInterOpNumThreads(1)
+                opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+                runCatching { opts.addConfigEntry("session.intra_op.allow_spinning", "0") }
+                runCatching { opts.addConfigEntry("session.inter_op.allow_spinning", "0") }
+                env.createSession(modelPath.toAbsolutePath().toString(), opts)
             }
-            val session = env.createSession(modelPath.toAbsolutePath().toString(), opts)
             val inputName = session.inputNames.first()
             MdxVocalSeparator(env, session, inputName)
         }
@@ -226,25 +243,63 @@ class MdxVocalSeparator private constructor(
         }
 
         fun hasCachedInstrumental(audioPath: Path): Boolean {
-            return Files.isRegularFile(stemCachePath(audioPath))
+            val file = stemCachePath(audioPath)
+            if (!Files.isRegularFile(file)) return false
+            val valid = runCatching {
+                DataInputStream(BufferedInputStream(InflaterInputStream(Files.newInputStream(file)), 4096)).use { dis ->
+                    val magic = dis.readInt()
+                    val frames = dis.readInt()
+                    magic == STEM_MAGIC && frames > 0
+                }
+            }.getOrDefault(false)
+            if (!valid) {
+                runCatching { Files.deleteIfExists(file) }
+            }
+            return valid
         }
 
         fun tryLoadCachedInstrumental(audioPath: Path, expectedFrames: Int): ShortArray? {
             val file = stemCachePath(audioPath)
             if (!Files.isRegularFile(file)) return null
-            return runCatching {
+            var deleteCorrupt = false
+            val result = runCatching {
                 DataInputStream(BufferedInputStream(InflaterInputStream(Files.newInputStream(file)), 65536)).use { dis ->
                     val magic = dis.readInt()
-                    if (magic != 0x4B545631) return@runCatching null
+                    if (magic != STEM_MAGIC) {
+                        deleteCorrupt = true
+                        return@runCatching null
+                    }
                     val frames = dis.readInt()
-                    if (frames != expectedFrames) return@runCatching null
-                    val out = ShortArray(frames * 2)
-                    for (i in out.indices) {
-                        out[i] = dis.readShort()
+                    if (frames <= 0 || frames != expectedFrames) {
+                        deleteCorrupt = true
+                        return@runCatching null
+                    }
+                    val totalShorts = frames * 2
+                    val out = ShortArray(totalShorts)
+                    val chunkBytes = ByteArray(65536)
+                    val chunkBuf = ByteBuffer.wrap(chunkBytes)
+                    var offset = 0
+                    while (offset < totalShorts) {
+                        val batchShorts = minOf(32768, totalShorts - offset)
+                        dis.readFully(chunkBytes, 0, batchShorts * 2)
+                        chunkBuf.clear()
+                        chunkBuf.asShortBuffer().get(out, offset, batchShorts)
+                        offset += batchShorts
                     }
                     out
                 }
+            }.onFailure {
+                deleteCorrupt = true
             }.getOrNull()
+
+            if (result != null) {
+                runCatching { Files.setLastModifiedTime(file, FileTime.fromMillis(System.currentTimeMillis())) }
+                return result
+            }
+            if (deleteCorrupt) {
+                runCatching { Files.deleteIfExists(file) }
+            }
+            return null
         }
 
         fun saveCachedInstrumentalSync(audioPath: Path, totalFrames: Int, instInterleaved: ShortArray) {
@@ -252,30 +307,65 @@ class MdxVocalSeparator private constructor(
         }
 
         fun saveCachedInstrumentalAsync(audioPath: Path, totalFrames: Int, instInterleaved: ShortArray) {
+            if (totalFrames <= 0) return
             val stemsDir = appDataRoot().resolve("stems")
             runCatching {
                 Files.createDirectories(stemsDir)
                 val target = stemCachePath(audioPath)
-                val tmp = stemsDir.resolve("${target.fileName}.tmp")
-                DataOutputStream(BufferedOutputStream(DeflaterOutputStream(Files.newOutputStream(tmp), Deflater(1)), 65536)).use { dos ->
-                    dos.writeInt(0x4B545631) // "KTV1"
-                    dos.writeInt(totalFrames)
-                    val count = minOf(totalFrames * 2, instInterleaved.size)
-                    for (i in 0 until count) {
-                        dos.writeShort(instInterleaved[i].toInt())
+                val tmp = stemsDir.resolve("${target.fileName}.tmp.${UUID.randomUUID()}")
+                activeTempFiles.add(tmp)
+                try {
+                    BufferedOutputStream(DeflaterOutputStream(Files.newOutputStream(tmp), Deflater(1)), 65536).use { out ->
+                        val header = ByteBuffer.allocate(8)
+                        header.putInt(STEM_MAGIC)
+                        header.putInt(totalFrames)
+                        out.write(header.array())
+
+                        val count = minOf(totalFrames * 2, instInterleaved.size)
+                        val chunkBytes = ByteArray(65536)
+                        val chunkBuf = ByteBuffer.wrap(chunkBytes)
+                        var offset = 0
+                        while (offset < count) {
+                            val batchShorts = minOf(32768, count - offset)
+                            chunkBuf.clear()
+                            val sb = chunkBuf.asShortBuffer()
+                            sb.put(instInterleaved, offset, batchShorts)
+                            out.write(chunkBytes, 0, batchShorts * 2)
+                            offset += batchShorts
+                        }
+                        if (count < totalFrames * 2) {
+                            val remainingShorts = totalFrames * 2 - count
+                            chunkBytes.fill(0)
+                            var rem = remainingShorts
+                            while (rem > 0) {
+                                val batchShorts = minOf(32768, rem)
+                                out.write(chunkBytes, 0, batchShorts * 2)
+                                rem -= batchShorts
+                            }
+                        }
                     }
+                    Files.move(tmp, target, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+                    evictOldStems(stemsDir, maxBytes = 2L * 1024L * 1024L * 1024L)
+                } finally {
+                    activeTempFiles.remove(tmp)
+                    runCatching { Files.deleteIfExists(tmp) }
                 }
-                Files.move(tmp, target, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
-                evictOldStems(stemsDir, maxBytes = 2L * 1024L * 1024L * 1024L)
             }
         }
 
         private fun evictOldStems(dir: Path, maxBytes: Long) {
-            val files = Files.list(dir).use { s ->
-                s.filter { Files.isRegularFile(it) && it.fileName.toString().endsWith(".ktvinst") }
-                    .map { it to Files.getLastModifiedTime(it).toMillis() }
-                    .toList()
+            val allFiles = Files.list(dir).use { s ->
+                s.filter { Files.isRegularFile(it) }.toList()
             }
+            for (p in allFiles) {
+                val name = p.fileName.toString()
+                if (name.contains(".tmp") && p !in activeTempFiles) {
+                    runCatching { Files.deleteIfExists(p) }
+                }
+            }
+            val files = allFiles
+                .filter { it.fileName.toString().endsWith(".ktvinst") }
+                .map { it to (runCatching { Files.getLastModifiedTime(it).toMillis() }.getOrDefault(0L)) }
             var total = files.sumOf { (p, _) -> runCatching { Files.size(p) }.getOrDefault(0L) }
             if (total <= maxBytes) return
             for ((p, _) in files.sortedBy { it.second }) {

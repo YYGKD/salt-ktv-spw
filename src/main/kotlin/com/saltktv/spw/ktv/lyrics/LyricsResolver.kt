@@ -1,5 +1,6 @@
 package com.saltktv.spw.ktv.lyrics
 
+import com.xuncorp.spw.workshop.api.WorkshopApi
 import java.nio.charset.Charset
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
@@ -74,14 +75,48 @@ object LyricsResolver {
             if (!utf8.contains('\uFFFD')) {
                 utf8
             } else {
-                val fallbackCharset = when {
-                    Charset.isSupported("GB18030") -> Charset.forName("GB18030")
-                    Charset.isSupported("GBK") -> Charset.forName("GBK")
-                    else -> Charset.defaultCharset()
-                }
-                String(bytes, fallbackCharset)
+                decodeLegacyHeuristic(bytes)
             }
         }.getOrNull()
+    }
+
+    /**
+     * UTF-8 failed. Pick the most plausible legacy encoding instead of blindly assuming GB18030,
+     * which can "successfully" decode Japanese Shift-JIS or Korean EUC-KR bytes into garbled Hanzi.
+     */
+    private fun decodeLegacyHeuristic(bytes: ByteArray): String {
+        val candidates = listOf("GB18030", "GBK", "MS932", "Shift_JIS", "EUC-KR")
+            .filter { runCatching { Charset.isSupported(it) }.getOrDefault(false) }
+        if (candidates.isEmpty()) return String(bytes, Charset.defaultCharset())
+        var best = String(bytes, Charset.forName(candidates.first()))
+        var bestScore = textPlausibility(best)
+        for (name in candidates.drop(1)) {
+            val decoded = runCatching { String(bytes, Charset.forName(name)) }.getOrNull() ?: continue
+            val score = textPlausibility(decoded)
+            if (score > bestScore) {
+                best = decoded
+                bestScore = score
+            }
+        }
+        return best
+    }
+
+    private fun textPlausibility(text: String): Int {
+        var score = 0
+        for (ch in text) {
+            val code = ch.code
+            when {
+                ch == '\uFFFD' -> score -= 8
+                code in 0x4E00..0x9FFF -> score += 3
+                code in 0x3400..0x4DBF -> score += 1
+                code in 0x3040..0x30FF || code in 0xAC00..0xD7AF -> score += 4
+                code in 0xE000..0xF8FF -> score -= 6
+                code < 0x20 && ch != '\n' && ch != '\r' && ch != '\t' -> score -= 4
+                code < 0x80 -> score += 1
+                else -> score += 1
+            }
+        }
+        return score
     }
 
     /**
@@ -91,9 +126,13 @@ object LyricsResolver {
     private fun readEmbeddedTagLyrics(audioPath: Path): String? {
         if (!Files.isRegularFile(audioPath)) return null
         return runCatching {
-            val loader = LyricsResolver::class.java.classLoader
-            val audioFileIo = Class.forName("org.jaudiotagger.audio.AudioFileIO", false, loader)
-            val fieldKey = Class.forName("org.jaudiotagger.tag.FieldKey", false, loader)
+            val ownLoader = LyricsResolver::class.java.classLoader
+            // jaudiotagger is bundled with the SPW host, so prefer the host classloader.
+            val hostLoader = runCatching { WorkshopApi.instance.javaClass.classLoader }.getOrNull()
+            val audioFileIo = loadTaggerClass("org.jaudiotagger.audio.AudioFileIO", hostLoader, ownLoader)
+                ?: return null
+            val fieldKey = loadTaggerClass("org.jaudiotagger.tag.FieldKey", hostLoader, ownLoader)
+                ?: return null
             val readMethod = audioFileIo.getMethod("read", java.io.File::class.java)
             val audioFile = readMethod.invoke(null, audioPath.toFile()) ?: return null
             val tag = audioFile.javaClass.getMethod("getTag").invoke(audioFile) ?: return null
@@ -102,5 +141,12 @@ object LyricsResolver {
             val text = getFirst.invoke(tag, lyricsKey) as? String
             text?.takeIf { it.isNotBlank() }
         }.getOrNull()
+    }
+
+    private fun loadTaggerClass(name: String, preferred: ClassLoader?, fallback: ClassLoader): Class<*>? {
+        if (preferred != null) {
+            runCatching { Class.forName(name, false, preferred) }.getOrNull()?.let { return it }
+        }
+        return runCatching { Class.forName(name, false, fallback) }.getOrNull()
     }
 }

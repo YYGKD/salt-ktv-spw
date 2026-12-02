@@ -8,6 +8,7 @@ import java.nio.file.Path
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicIntegerArray
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.concurrent.thread
 import kotlin.math.sqrt
@@ -47,7 +48,11 @@ class BassStagePlayer(
     private val bassResult: Result<BassNative> = BassNative.loadOrNull()
     private val bass: BassNative? = bassResult.getOrNull()
 
-    private val mdxLazy: Result<MdxVocalSeparator> by lazy { MdxVocalSeparator.createOrNull() }
+    private val mdxInitialized = AtomicBoolean(false)
+    private val mdxLazy: Result<MdxVocalSeparator> by lazy {
+        mdxInitialized.set(true)
+        MdxVocalSeparator.createOrNull()
+    }
     private val wasapiLazy: Result<BassWasapiNative> by lazy {
         val engine = bass ?: return@lazy Result.failure(IllegalStateException("BASS unavailable"))
         BassWasapiNative.loadOrNull(engine)
@@ -62,8 +67,11 @@ class BassStagePlayer(
     @Volatile
     private var activeSession: StemStreamSession? = null
     private var activeChannel: Int = 0
+    private var activeDspHandle: Int = 0
     private var activeContextId: Long = 0L
     private var activeFallbackPath: Path? = null
+    @Volatile
+    private var directPlaybackStarted: Boolean = false
 
     private var previewChannel: Int = 0
     private var previewDurationMs: Long = 0L
@@ -169,10 +177,15 @@ class BassStagePlayer(
 
     fun setAiPreseparationEnabled(enabled: Boolean) {
         aiCoordinator.setEnabled(enabled)
-        if (enabled && activeSession != null) {
-            separationStatus = separationStatus.copy(
-                active = !activeSession!!.isComplete() && activeSession!!.pairedPath == null
-            )
+        synchronized(lock) {
+            val session = activeSession
+            if (session != null) {
+                val keepActive = !session.isComplete() && session.pairedPath == null &&
+                    (enabled || session.aiExplicitlyRequested || vocalVolume < 0.95f || accompanimentMode == AccompanimentMode.AI_SEPARATED)
+                separationStatus = separationStatus.copy(active = keepActive)
+            } else if (!enabled) {
+                separationStatus = separationStatus.copy(active = false)
+            }
         }
     }
 
@@ -252,6 +265,7 @@ class BassStagePlayer(
                     activeSession = session
                     activeChannel = finalHandle
                     applyMixVolumesToSessionLocked(session)
+                    engine.setVolume(finalHandle, masterVolume.coerceIn(0f, 1f))
                     if (engine.supportsPitchShift) {
                         engine.setPitchSemitones(finalHandle, pitchSemitones)
                     }
@@ -282,11 +296,14 @@ class BassStagePlayer(
                 throw IllegalStateException("Failed to open stream for $originalPath (BASS error ${engine.lastError()})")
             }
             activeChannel = direct
-            engine.setVolume(direct, masterVolume.coerceIn(0f, 1.5f))
+            engine.setVolume(direct, masterVolume.coerceIn(0f, 1f))
             if (startPositionMs > 0L) {
                 engine.setPositionMs(direct, startPositionMs)
             }
-            if (autoPlay && !isCancelled()) engine.play(direct, restart = false)
+            if (autoPlay && !isCancelled()) {
+                engine.play(direct, restart = false)
+                directPlaybackStarted = true
+            }
             return TrackAudioInfo(
                 durationMs = engine.getDurationMs(direct),
                 hasPairedInstrumental = paired != null,
@@ -303,6 +320,7 @@ class BassStagePlayer(
             if (activeChannel != 0) {
                 desiredPlaying = false
                 playedClockPlaying = false
+                recorder?.setPlaybackPaused(true)
                 runCatching { engine.pause(activeChannel) }
             }
             val targetDev = resolveTargetDeviceLocked(engine)
@@ -311,7 +329,7 @@ class BassStagePlayer(
             if (chan == 0) return 0L
             previewChannel = chan
             previewDurationMs = engine.getDurationMs(chan)
-            engine.setVolume(chan, masterVolume.coerceIn(0f, 1.5f))
+            engine.setVolume(chan, masterVolume.coerceIn(0f, 1f))
             if (startPositionMs > 0L) {
                 engine.setPositionMs(chan, startPositionMs.coerceIn(0L, previewDurationMs.coerceAtLeast(1L)))
             }
@@ -371,9 +389,14 @@ class BassStagePlayer(
             activeSession?.let {
                 if (wakeAi) it.aiExplicitlyRequested = true
                 applyMixVolumesToSessionLocked(it)
-            } ?: bass?.setVolume(activeChannel, masterVolume)
+                if (activeChannel != 0) {
+                    bass?.setVolume(activeChannel, masterVolume.coerceIn(0f, 1f))
+                }
+            } ?: run {
+                if (activeChannel != 0) bass?.setVolume(activeChannel, masterVolume.coerceIn(0f, 1f))
+            }
             if (previewChannel != 0) {
-                bass?.setVolume(previewChannel, masterVolume)
+                bass?.setVolume(previewChannel, masterVolume.coerceIn(0f, 1f))
             }
         }
         if (wakeAi) {
@@ -436,6 +459,9 @@ class BassStagePlayer(
                 if (!engine.play(activeChannel, restart = false)) {
                     rebindOrRecreateLocked(engine, resolveTargetDeviceLocked(engine))
                 }
+                if (activeSession == null) {
+                    directPlaybackStarted = true
+                }
                 val curMs = if (activeSession != null) {
                     (seekAnchorMs + engine.getPositionMs(activeChannel)).coerceAtMost(activeSession!!.durationMs)
                 } else {
@@ -478,8 +504,9 @@ class BassStagePlayer(
         synchronized(lock) {
             val hostDev = engine.currentOutputDevice()
             val targetDev = resolveTargetDeviceLocked(engine)
-            val streamDead = activeSession != null && desiredPlaying &&
-                (activeChannel == 0 || engine.isActive(activeChannel) == BassNative.BASS_ACTIVE_STOPPED) &&
+            val chanState = if (activeChannel != 0) engine.isActive(activeChannel) else BassNative.BASS_ACTIVE_STOPPED
+            val streamDead = desiredPlaying &&
+                (activeChannel == 0 || chanState == BassNative.BASS_ACTIVE_STOPPED || chanState == BASS_ACTIVE_PAUSED_DEVICE) &&
                 activeSession?.endedReached != true
 
             val needsRebind = (hostDev < 0) ||
@@ -500,6 +527,7 @@ class BassStagePlayer(
     fun seekTo(positionMs: Long) {
         val engine = bass ?: return
         synchronized(lock) {
+            recorder?.onSeek()
             val session = activeSession
             if (session != null && activeChannel != 0) {
                 val targetFrame = ((positionMs.coerceAtLeast(0L) * MdxVocalSeparator.SAMPLE_RATE) / 1000L)
@@ -583,8 +611,7 @@ class BassStagePlayer(
         val ctxId = NEXT_CONTEXT.incrementAndGet()
         STREAM_REGISTRY[ctxId] = session
 
-        engine.setConfigOption(BassNative.BASS_CONFIG_BUFFER, 100)
-        engine.setConfigOption(BassNative.BASS_CONFIG_UPDATEPERIOD, 10)
+        engine.setConfigOption(BassNative.BASS_CONFIG_BUFFER, 120)
         val customDecode = engine.createCustomStream(
             freq = MdxVocalSeparator.SAMPLE_RATE,
             channels = 2,
@@ -607,11 +634,14 @@ class BassStagePlayer(
             customDecode
         }
         engine.setConfigOption(BassNative.BASS_CONFIG_BUFFER, 500)
-        engine.setConfigOption(BassNative.BASS_CONFIG_UPDATEPERIOD, 100)
         if (finalHandle == 0) {
             STREAM_REGISTRY.remove(ctxId)
         } else {
             activeContextId = ctxId
+            val dspStub = session.dspStub
+            if (dspStub != null) {
+                activeDspHandle = engine.addDsp(finalHandle, dspStub, MemorySegment.ofAddress(ctxId), priority = 0)
+            }
         }
         return finalHandle
     }
@@ -624,24 +654,31 @@ class BassStagePlayer(
         if (session == null) {
             val fallback = activeFallbackPath
             if (fallback != null && activeChannel != 0) {
-                val moved = engine.setChannelDevice(activeChannel, boundDev)
+                val curState = engine.isActive(activeChannel)
+                val moved = curState != BASS_ACTIVE_PAUSED_DEVICE && engine.setChannelDevice(activeChannel, boundDev)
                 if (!moved) {
                     val pos = engine.getPositionMs(activeChannel)
                     runCatching { engine.freeStream(activeChannel) }
                     val direct = engine.createPlaybackFloatStream(fallback)
                     activeChannel = direct
                     if (direct != 0) {
-                        engine.setVolume(direct, masterVolume)
+                        engine.setVolume(direct, masterVolume.coerceIn(0f, 1f))
                         if (pos > 0L) engine.setPositionMs(direct, pos)
-                        if (desiredPlaying) engine.play(direct, restart = false)
+                        if (desiredPlaying) {
+                            engine.play(direct, restart = false)
+                            directPlaybackStarted = true
+                        }
                     }
                 }
             }
             return boundDev
         }
 
-        if (activeChannel != 0 && engine.setChannelDevice(activeChannel, boundDev) &&
-            (!desiredPlaying || engine.isActive(activeChannel) != BassNative.BASS_ACTIVE_STOPPED)
+        val activeState = if (activeChannel != 0) engine.isActive(activeChannel) else BassNative.BASS_ACTIVE_STOPPED
+        if (activeChannel != 0 &&
+            activeState != BASS_ACTIVE_PAUSED_DEVICE &&
+            engine.setChannelDevice(activeChannel, boundDev) &&
+            (!desiredPlaying || activeState != BassNative.BASS_ACTIVE_STOPPED)
         ) {
             return boundDev
         }
@@ -652,6 +689,10 @@ class BassStagePlayer(
             session.currentFrameMs()
         }
         if (activeChannel != 0) {
+            if (activeDspHandle != 0) {
+                runCatching { engine.removeDsp(activeChannel, activeDspHandle) }
+                activeDspHandle = 0
+            }
             runCatching { engine.stop(activeChannel) }
             runCatching { engine.freeStream(activeChannel) }
             activeChannel = 0
@@ -664,9 +705,11 @@ class BassStagePlayer(
         activeChannel = recreated
         if (recreated != 0) {
             applyMixVolumesToSessionLocked(session)
+            engine.setVolume(recreated, masterVolume.coerceIn(0f, 1f))
             if (engine.supportsPitchShift) {
                 engine.setPitchSemitones(recreated, pitchSemitones)
             }
+            updatePlayedClockLocked(resumeFrame, playing = desiredPlaying)
             if (desiredPlaying) {
                 engine.play(recreated, restart = true)
             }
@@ -717,8 +760,10 @@ class BassStagePlayer(
         val engine = bass ?: return false
         synchronized(lock) {
             if (activeChannel == 0) return false
-            return engine.isActive(activeChannel) == BassNative.BASS_ACTIVE_STOPPED &&
-                (activeSession?.endedReached == true || activeSession == null)
+            val stopped = engine.isActive(activeChannel) == BassNative.BASS_ACTIVE_STOPPED
+            if (!stopped) return false
+            val session = activeSession
+            return if (session != null) session.endedReached else directPlaybackStarted
         }
     }
 
@@ -731,7 +776,12 @@ class BassStagePlayer(
     }
 
     private fun releaseActiveLocked(engine: BassNative) {
+        directPlaybackStarted = false
         if (activeChannel != 0) {
+            if (activeDspHandle != 0) {
+                runCatching { engine.removeDsp(activeChannel, activeDspHandle) }
+                activeDspHandle = 0
+            }
             runCatching { engine.stop(activeChannel) }
             runCatching { engine.freeStream(activeChannel) }
             activeChannel = 0
@@ -761,7 +811,7 @@ class BassStagePlayer(
         }
         aiCoordinator.close()
         synchronized(lock) {
-            if (mdxLazy.isSuccess) {
+            if (mdxInitialized.get() && mdxLazy.isSuccess) {
                 runCatching { mdxLazy.getOrNull()?.close() }
             }
             runCatching { callbackArena.close() }
@@ -777,7 +827,7 @@ class BassStagePlayer(
 
     internal inner class StemStreamSession(
         val originalPath: Path,
-        val pairedPath: Path?,
+        @Volatile var pairedPath: Path?,
         private val origPcm: ShortArray,
         val totalFrames: Int,
         initialFrame: Int,
@@ -787,8 +837,14 @@ class BassStagePlayer(
 
         val durationMs: Long = (totalFrames.toLong() * 1000L) / MdxVocalSeparator.SAMPLE_RATE
         val blockCount = MdxVocalSeparator.blockCountFor(totalFrames)
-        private val blockReady = inheritedPartial?.blockReady ?: BooleanArray(blockCount)
-        private var doneCount = inheritedPartial?.doneCount ?: 0
+        private val blockReady = AtomicIntegerArray(blockCount)
+        private val doneCount = AtomicInteger(0)
+
+        private val dspArena = Arena.ofShared()
+        private val dspDispatcher = PostTempoDspDispatcher()
+        val dspStub: MemorySegment? = if (bass != null) {
+            runCatching { BassNative.createDspUpcallStub(dspArena, dspDispatcher, "onPostTempoDsp") }.getOrNull()
+        } else null
 
         @Volatile
         private var instPcm: ShortArray? = preloadedCache ?: inheritedPartial?.instBuf
@@ -813,32 +869,58 @@ class BassStagePlayer(
         var endedReached: Boolean = false
             private set
 
+        @Volatile
+        private var lastStemBlend: Float = -1f
+
         private val cursorFrame = AtomicInteger(initialFrame)
+        private val dspAnchorFrame = AtomicInteger(initialFrame)
+        private val dspFramesCursor = AtomicLong(0L)
         private val closedFlag = AtomicBoolean(false)
         private var pairedLoaderThread: Thread? = null
 
         init {
             if (preloadedCache != null) {
-                blockReady.fill(true)
-                doneCount = blockCount
+                for (i in 0 until blockCount) {
+                    blockReady.set(i, 1)
+                }
+                doneCount.set(blockCount)
+            } else if (inheritedPartial != null) {
+                var count = 0
+                val src = inheritedPartial.blockReady
+                val limit = minOf(blockCount, src.size)
+                for (i in 0 until limit) {
+                    if (src[i]) {
+                        blockReady.set(i, 1)
+                        count++
+                    }
+                }
+                doneCount.set(count)
             }
         }
 
+        private fun copyBlockReadyBooleans(): BooleanArray = BooleanArray(blockCount) { blockReady.get(it) != 0 }
+
         fun seekToFrame(frame: Int) {
+            val clamped = frame.coerceIn(0, totalFrames)
             endedReached = false
-            cursorFrame.set(frame.coerceIn(0, totalFrames))
+            lastStemBlend = -1f
+            cursorFrame.set(clamped)
+            dspAnchorFrame.set(clamped)
+            dspFramesCursor.set(0L)
         }
 
         fun currentFrameMs(): Long = (cursorFrame.get().toLong() * 1000L) / MdxVocalSeparator.SAMPLE_RATE
 
         fun isClosed(): Boolean = closedFlag.get()
 
-        fun isComplete(): Boolean = doneCount >= blockCount
+        fun isComplete(): Boolean = doneCount.get() >= blockCount
 
-        fun completedBlockCount(): Int = doneCount
+        fun completedBlockCount(): Int = doneCount.get()
 
-        fun progressFraction(): Float =
-            if (blockCount > 0) (doneCount.toFloat() / blockCount.toFloat()).coerceIn(0f, 1f) else 0f
+        fun progressFraction(): Float {
+            val done = doneCount.get()
+            return if (blockCount > 0) (done.toFloat() / blockCount.toFloat()).coerceIn(0f, 1f) else 0f
+        }
 
         fun needsAiSeparation(presepEnabled: Boolean, activeMixNeedsAi: Boolean): Boolean {
             if (closedFlag.get() || pairedPath != null || isComplete()) return false
@@ -857,8 +939,10 @@ class BassStagePlayer(
                         val copyLen = minOf(aligned.size, pairedPcm.size)
                         System.arraycopy(pairedPcm, 0, aligned, 0, copyLen)
                         instPcm = aligned
-                        blockReady.fill(true)
-                        doneCount = blockCount
+                        for (i in 0 until blockCount) {
+                            blockReady.set(i, 1)
+                        }
+                        doneCount.set(blockCount)
                         separationStatus = SeparationStatus(
                             active = false,
                             aiAvailable = true,
@@ -866,7 +950,22 @@ class BassStagePlayer(
                             totalBlocks = blockCount,
                             usingPairedFile = true
                         )
-                        onStemsUpdated?.invoke(originalPath, origPcm, aligned, blockReady.copyOf())
+                        onStemsUpdated?.invoke(originalPath, origPcm, aligned, copyBlockReadyBooleans())
+                    }.onFailure {
+                        if (!closedFlag.get()) {
+                            pairedPath = null
+                            if (currentPairedPath == paired) {
+                                currentPairedPath = null
+                            }
+                            separationStatus = SeparationStatus(
+                                active = aiCoordinator.isEnabled() || aiExplicitlyRequested || vocalVolume < 0.95f,
+                                aiAvailable = (mdxInitialized.get() && mdxLazy.isSuccess) || separationStatus.aiAvailable,
+                                completedBlocks = doneCount.get(),
+                                totalBlocks = blockCount,
+                                usingPairedFile = false
+                            )
+                            aiCoordinator.notifyWorkAvailable()
+                        }
                     }
                 }
                 return
@@ -880,14 +979,14 @@ class BassStagePlayer(
                     totalBlocks = blockCount,
                     fromCache = true
                 )
-                onStemsUpdated?.invoke(originalPath, origPcm, instPcm, blockReady.copyOf())
+                onStemsUpdated?.invoke(originalPath, origPcm, instPcm, copyBlockReadyBooleans())
                 return
             }
 
             separationStatus = SeparationStatus(
                 active = aiCoordinator.isEnabled() || aiExplicitlyRequested || vocalVolume < 0.95f,
-                aiAvailable = mdxLazy.isSuccess || separationStatus.aiAvailable,
-                completedBlocks = doneCount,
+                aiAvailable = (mdxInitialized.get() && mdxLazy.isSuccess) || separationStatus.aiAvailable,
+                completedBlocks = doneCount.get(),
                 totalBlocks = blockCount
             )
         }
@@ -898,35 +997,45 @@ class BassStagePlayer(
             val playBlk = MdxVocalSeparator.blockIndexForFrame(cursorFrame.get())
             val nextBlk = findNextUnseparatedBlock(playBlk)
             if (nextBlk < 0) {
-                doneCount = blockCount
+                doneCount.set(blockCount)
                 return
             }
-            mdx.separateBlockInto(nextBlk, origPcm, buf, totalFrames)
+            val prevReady = nextBlk > 0 && blockReady.get(nextBlk - 1) != 0
+            val nextReady = nextBlk + 1 < blockCount && blockReady.get(nextBlk + 1) != 0
+            mdx.separateBlockInto(
+                blockIndex = nextBlk,
+                origInterleaved = origPcm,
+                instInterleaved = buf,
+                totalFrames = totalFrames,
+                prevBlockReady = prevReady,
+                nextBlockReady = nextReady
+            )
             if (closedFlag.get() || mdx.closed) return
-            if (!blockReady[nextBlk]) {
-                blockReady[nextBlk] = true
-                doneCount++
+            val done = if (blockReady.compareAndSet(nextBlk, 0, 1)) {
+                doneCount.incrementAndGet()
+            } else {
+                doneCount.get()
             }
             if (!closedFlag.get()) {
                 separationStatus = SeparationStatus(
-                    active = doneCount < blockCount,
+                    active = done < blockCount,
                     aiAvailable = true,
-                    completedBlocks = doneCount,
+                    completedBlocks = done,
                     totalBlocks = blockCount
                 )
             }
-            if (!closedFlag.get() && !mdx.closed && doneCount >= blockCount) {
+            if (!closedFlag.get() && !mdx.closed && done >= blockCount) {
                 MdxVocalSeparator.saveCachedInstrumentalSync(originalPath, totalFrames, buf)
-                onStemsUpdated?.invoke(originalPath, origPcm, buf, blockReady.copyOf())
-            } else if (!closedFlag.get() && !mdx.closed && (doneCount == 2 || doneCount == blockCount / 2)) {
-                onStemsUpdated?.invoke(originalPath, origPcm, buf, blockReady.copyOf())
+                onStemsUpdated?.invoke(originalPath, origPcm, buf, copyBlockReadyBooleans())
+            } else if (!closedFlag.get() && !mdx.closed && (done == 2 || done == blockCount / 2)) {
+                onStemsUpdated?.invoke(originalPath, origPcm, buf, copyBlockReadyBooleans())
             }
         }
 
         private fun findNextUnseparatedBlock(startBlock: Int): Int {
             for (offset in 0 until blockCount) {
                 val idx = (startBlock + offset) % blockCount
-                if (!blockReady[idx]) return idx
+                if (blockReady.get(idx) == 0) return idx
             }
             return -1
         }
@@ -944,10 +1053,11 @@ class BassStagePlayer(
             val bytesToWrite = framesToWrite * 8
             val seg = buffer.reinterpret(bytesToWrite.toLong())
 
-            val mVol = masterVol
             val iVol = instVol
             val vVol = vocalVol
             val instBuf = instPcm
+            var stemBlend = lastStemBlend
+            val blendStep = 1f / 220f // ~5ms smooth ramp at 44.1 kHz
 
             var sumSq = 0.0
             for (f in 0 until framesToWrite) {
@@ -957,20 +1067,35 @@ class BassStagePlayer(
                 val origR = origPcm[sampleIdx + 1] / 32768f
 
                 val blk = MdxVocalSeparator.blockIndexForFrame(frameIdx)
-                val stemAvailable = instBuf != null && blk < blockReady.size && blockReady[blk]
+                val stemAvailable = instBuf != null && blk < blockCount && blockReady.get(blk) != 0
+                val targetBlend = if (stemAvailable) 1f else 0f
+                if (stemBlend < 0f) {
+                    stemBlend = targetBlend
+                } else if (stemBlend < targetBlend) {
+                    stemBlend = minOf(targetBlend, stemBlend + blendStep)
+                } else if (stemBlend > targetBlend) {
+                    stemBlend = maxOf(targetBlend, stemBlend - blendStep)
+                }
 
                 val outL: Float
                 val outR: Float
-                if (stemAvailable) {
+                if (stemBlend <= 0f || instBuf == null) {
+                    outL = softLimit(origL)
+                    outR = softLimit(origR)
+                } else {
                     val instL = instBuf[sampleIdx] / 32768f
                     val instR = instBuf[sampleIdx + 1] / 32768f
                     val vocL = origL - instL
                     val vocR = origR - instR
-                    outL = softLimit(mVol * (iVol * instL + vVol * vocL))
-                    outR = softLimit(mVol * (iVol * instR + vVol * vocR))
-                } else {
-                    outL = softLimit(mVol * origL)
-                    outR = softLimit(mVol * origR)
+                    val stemOutL = softLimit(iVol * instL + vVol * vocL)
+                    val stemOutR = softLimit(iVol * instR + vVol * vocR)
+                    if (stemBlend >= 1f) {
+                        outL = stemOutL
+                        outR = stemOutR
+                    } else {
+                        outL = softLimit(origL * (1f - stemBlend) + stemOutL * stemBlend)
+                        outR = softLimit(origR * (1f - stemBlend) + stemOutR * stemBlend)
+                    }
                 }
 
                 val outOffset = f.toLong() * 8L
@@ -980,15 +1105,7 @@ class BassStagePlayer(
                 val mono = 0.5f * (outL + outR)
                 sumSq += (mono * mono).toDouble()
             }
-
-            val estPlayed = if (playedClockPlaying) {
-                val elapsedNs = (System.nanoTime() - playedClockNano).coerceIn(0L, 1_000_000_000L)
-                playedClockFrame + ((elapsedNs * MdxVocalSeparator.SAMPLE_RATE) / 1_000_000_000L).toInt()
-            } else {
-                playedClockFrame
-            }
-            val leadFrames = (startFrame - estPlayed).coerceIn(0, 44100)
-            recorder?.captureMixedFrameChunk(seg, framesToWrite, leadFrames)
+            lastStemBlend = stemBlend
 
             if (framesToWrite > 0) {
                 latestRmsLevel = sqrt((sumSq / framesToWrite).toFloat()).coerceIn(0f, 1f)
@@ -1004,6 +1121,35 @@ class BassStagePlayer(
             }
         }
 
+        fun processPostTempoDsp(buffer: MemorySegment, byteLength: Int) {
+            if (closedFlag.get() || buffer.address() == 0L || byteLength <= 0) return
+            val frames = byteLength / 8
+            if (frames <= 0) return
+            val seg = buffer.reinterpret((frames * 8).toLong())
+
+            val dspStart = dspAnchorFrame.get() + dspFramesCursor.getAndAdd(frames.toLong()).toInt()
+            val estPlayed = if (playedClockPlaying) {
+                val elapsedNs = (System.nanoTime() - playedClockNano).coerceIn(0L, 1_000_000_000L)
+                playedClockFrame + ((elapsedNs * MdxVocalSeparator.SAMPLE_RATE) / 1_000_000_000L).toInt()
+            } else {
+                playedClockFrame
+            }
+            val leadFrames = (dspStart - estPlayed).coerceIn(0, 44100)
+            recorder?.captureMixedFrameChunk(seg, frames, leadFrames)
+
+            val mVol = masterVol
+            if (mVol > 1.001f) {
+                val totalSamples = frames * 2
+                var i = 0
+                while (i < totalSamples) {
+                    val off = i.toLong() * 4L
+                    val v = softLimit(seg.get(ValueLayout.JAVA_FLOAT, off) * mVol)
+                    seg.set(ValueLayout.JAVA_FLOAT, off, v)
+                    i++
+                }
+            }
+        }
+
         private fun softLimit(x: Float): Float {
             return if (x > 0.98f || x < -0.98f) tanh(x.toDouble()).toFloat() else x
         }
@@ -1012,6 +1158,18 @@ class BassStagePlayer(
             closedFlag.set(true)
             pairedLoaderThread?.interrupt()
             pairedLoaderThread = null
+            runCatching { dspArena.close() }
+        }
+    }
+
+    internal class PostTempoDspDispatcher {
+        @Suppress("unused")
+        fun onPostTempoDsp(dspHandle: Int, channel: Int, buffer: MemorySegment, byteLength: Int, user: MemorySegment) {
+            if (buffer.address() == 0L || byteLength <= 0) return
+            val session = STREAM_REGISTRY[user.address()] ?: return
+            runCatching {
+                session.processPostTempoDsp(buffer, byteLength)
+            }
         }
     }
 
@@ -1027,6 +1185,7 @@ class BassStagePlayer(
     }
 
     private companion object {
+        const val BASS_ACTIVE_PAUSED_DEVICE = 4
         val NEXT_CONTEXT = AtomicLong(1L)
         val STREAM_REGISTRY = ConcurrentHashMap<Long, StemStreamSession>()
     }

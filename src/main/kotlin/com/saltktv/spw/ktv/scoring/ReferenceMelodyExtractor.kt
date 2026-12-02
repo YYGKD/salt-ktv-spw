@@ -90,16 +90,25 @@ object ReferenceMelodyExtractor {
         val midiRaw = FloatArray(stepCount)
         val confRaw = FloatArray(stepCount)
 
-        // 2nd-order Butterworth vocal bandpass @ 145 Hz - 880 Hz (22,050 Hz)
-        val hp = BiquadFilter.highPass(cutoffHz = 145.0, sampleRate = TARGET_RATE.toDouble(), q = 0.7071)
-        val lp = BiquadFilter.lowPass(cutoffHz = 880.0, sampleRate = TARGET_RATE.toDouble(), q = 0.7071)
+        // 2nd-order Butterworth vocal bandpass: 82-880 Hz for isolated stems (supports male bass/baritone E2), 100-880 Hz for fallback
+        val hpStem = BiquadFilter.highPass(cutoffHz = 82.0, sampleRate = TARGET_RATE.toDouble(), q = 0.7071)
+        val lpStem = BiquadFilter.lowPass(cutoffHz = 880.0, sampleRate = TARGET_RATE.toDouble(), q = 0.7071)
+        val hpFallback = BiquadFilter.highPass(cutoffHz = 100.0, sampleRate = TARGET_RATE.toDouble(), q = 0.7071)
+        val lpFallback = BiquadFilter.lowPass(cutoffHz = 880.0, sampleRate = TARGET_RATE.toDouble(), q = 0.7071)
 
-        // Strict YIN for lead singing frequencies (130-880 Hz) with zero loose fallback
-        val yin = YinPitchDetector(
+        // Strict YIN for lead singing frequencies with zero loose fallback
+        val yinStem = YinPitchDetector(
             sampleRate = TARGET_RATE,
             bufferSize = YIN_SIZE,
             threshold = 0.17f,
-            minHz = 130f,
+            minHz = 82f,
+            maxHz = 880f
+        )
+        val yinFallback = YinPitchDetector(
+            sampleRate = TARGET_RATE,
+            bufferSize = YIN_SIZE,
+            threshold = 0.17f,
+            minHz = 100f,
             maxHz = 880f
         )
         val ring = FloatArray(YIN_SIZE)
@@ -146,14 +155,14 @@ object ReferenceMelodyExtractor {
                     val r1 = origPcm[idx1 + 1] / 32768f
                     val l = 0.5f * (l0 + l1)
                     val r = 0.5f * (r0 + r1)
-                    0.55f * (l + r) - 0.55f * abs(l - r)
+                    0.5f * (l + r)
                 }
 
                 stepOrigSq += (origAvg * origAvg).toDouble()
                 stepVocSq += (s * s).toDouble()
                 stepSamples++
 
-                val filtered = lp.process(hp.process(s))
+                val filtered = if (stemOk) lpStem.process(hpStem.process(s)) else lpFallback.process(hpFallback.process(s))
                 ring[ringPos] = filtered
                 ringPos = (ringPos + 1) % YIN_SIZE
                 f += 2
@@ -180,8 +189,10 @@ object ReferenceMelodyExtractor {
             }
 
             val gate = if (usedPureStem) 0.016f else 0.022f
+            val minFreq = if (usedPureStem) 82f else 100f
+            val yin = if (usedPureStem) yinStem else yinFallback
             val detected = yin.detect(frameCopy, noiseGateRms = gate, allowFallback = false)
-            if (detected != null && detected.confidence >= 0.72f && detected.frequencyHz in 130f..880f) {
+            if (detected != null && detected.confidence >= 0.72f && detected.frequencyHz in minFreq..880f) {
                 midiRaw[stepIdx] = detected.midiNote
                 confRaw[stepIdx] = detected.confidence
             } else {

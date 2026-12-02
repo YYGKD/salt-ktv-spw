@@ -18,6 +18,7 @@ import java.net.URLDecoder
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import kotlin.math.roundToInt
 
 data class LanServerState(
     val running: Boolean = false,
@@ -51,7 +52,8 @@ class LanKtvServer(
                 val ss = ServerSocket()
                 ss.reuseAddress = true
                 ss.bind(InetSocketAddress("0.0.0.0", targetPort))
-                val pool = Executors.newCachedThreadPool { r ->
+                // Bounded pool: prevents unbounded thread growth from stalled mobile clients.
+                val pool = Executors.newFixedThreadPool(16) { r ->
                     Thread(r, "SaltKTV-HttpWorker").apply { isDaemon = true }
                 }
                 serverSocket = ss
@@ -98,67 +100,119 @@ class LanKtvServer(
         }
     }
 
-    private fun handleClient(socket: Socket) {
-        socket.soTimeout = 8000
-        socket.use { sock ->
-            val input = BufferedInputStream(sock.getInputStream())
-            val output = sock.getOutputStream()
-            val req = readHttpRequest(input) ?: return
-
-            val (path, query) = splitPathAndQuery(req.target)
-            when {
-                req.method == "OPTIONS" -> writeResponse(output, 204, "text/plain; charset=utf-8", ByteArray(0))
-                req.method == "GET" && (path == "/" || path == "/index.html") -> {
-                    writeResponse(output, 200, "text/html; charset=utf-8", MOBILE_WEB_HTML.toByteArray(StandardCharsets.UTF_8))
-                }
-                req.method == "GET" && path == "/api/state" -> {
-                    writeResponse(output, 200, "application/json; charset=utf-8", buildStateJson().toByteArray(StandardCharsets.UTF_8))
-                }
-                req.method == "GET" && path == "/api/library" -> {
-                    val q = query["q"] ?: ""
-                    val fav = query["fav"] == "1" || query["fav"] == "true"
-                    writeResponse(output, 200, "application/json; charset=utf-8", buildLibraryJson(q, fav).toByteArray(StandardCharsets.UTF_8))
-                }
-                req.method == "GET" && path == "/api/queue" -> {
-                    writeResponse(output, 200, "application/json; charset=utf-8", buildQueueJson().toByteArray(StandardCharsets.UTF_8))
-                }
-                req.method == "POST" && path == "/api/queue/add" -> {
-                    val body = parseFlatJsonFields(req.body)
-                    val id = body["id"] ?: ""
-                    val next = body["next"] == "true"
-                    val item = engine.libraryIndex.findById(id)
-                    if (item == null) {
-                        writeJsonError(output, 404, "未找到歌曲")
-                    } else {
-                        if (next) {
-                            engine.insertNext(item, "手机插播")
-                        } else {
-                            engine.orderSong(item, "手机点歌")
-                        }
-                        writeResponse(output, 200, "application/json; charset=utf-8", """{"ok":true}""".toByteArray(StandardCharsets.UTF_8))
-                    }
-                }
-                req.method == "POST" && path == "/api/queue/top" -> {
-                    val body = parseFlatJsonFields(req.body)
-                    val queueId = body["queueId"]?.toLongOrNull()
-                    if (queueId != null) engine.queueManager.moveToTop(queueId)
-                    writeResponse(output, 200, "application/json; charset=utf-8", """{"ok":true}""".toByteArray(StandardCharsets.UTF_8))
-                }
-                req.method == "POST" && path == "/api/queue/remove" -> {
-                    val body = parseFlatJsonFields(req.body)
-                    val queueId = body["queueId"]?.toLongOrNull()
-                    if (queueId != null) engine.queueManager.remove(queueId)
-                    writeResponse(output, 200, "application/json; charset=utf-8", """{"ok":true}""".toByteArray(StandardCharsets.UTF_8))
-                }
-                req.method == "POST" && path == "/api/control" -> {
-                    val body = parseFlatJsonFields(req.body)
-                    val action = body["action"] ?: ""
-                    handleControlAction(action)
-                    writeResponse(output, 200, "application/json; charset=utf-8", buildStateJson().toByteArray(StandardCharsets.UTF_8))
-                }
-                else -> writeJsonError(output, 404, "Not found")
+    /**
+     * Applies a new configured port. Restarts the listener cleanly when it is already
+     * running on a different port, otherwise just records the port for the next start.
+     */
+    fun setConfiguredPort(port: Int) {
+        val targetPort = port.coerceIn(1024, 65535)
+        synchronized(lock) {
+            val current = _state.value
+            if (current.running && current.port != targetPort) {
+                stop()
+                start(targetPort)
+            } else if (!current.running) {
+                _state.value = current.copy(port = targetPort)
             }
         }
+    }
+
+    /** Recomputes LAN URLs on demand (e.g. when opening the QR modal after a network change). */
+    fun refreshLanUrls() {
+        synchronized(lock) {
+            val current = _state.value
+            if (!current.running) return
+            _state.value = current.copy(
+                lanUrls = discoverLanAddresses().map { "http://$it:${current.port}/" }
+            )
+        }
+    }
+
+    private fun handleClient(socket: Socket) {
+        try {
+            socket.soTimeout = 8000
+            socket.use { sock ->
+                val input = BufferedInputStream(sock.getInputStream())
+                val output = sock.getOutputStream()
+                val req = readHttpRequest(input) ?: return
+
+                val (path, query) = splitPathAndQuery(req.target)
+                when {
+                    req.method == "OPTIONS" -> writeResponse(output, 204, "text/plain; charset=utf-8", ByteArray(0))
+                    req.method == "GET" && (path == "/" || path == "/index.html") -> {
+                        writeResponse(output, 200, "text/html; charset=utf-8", remoteAppHtmlBytes())
+                    }
+                    req.method == "GET" && path == "/api/state" -> {
+                        writeResponse(output, 200, "application/json; charset=utf-8", buildStateJson().toByteArray(StandardCharsets.UTF_8))
+                    }
+                    req.method == "GET" && path == "/api/library" -> {
+                        val q = query["q"] ?: ""
+                        val fav = query["fav"] == "1" || query["fav"] == "true"
+                        val offset = (query["offset"]?.toIntOrNull() ?: 0).coerceIn(0, 100_000)
+                        val limit = (query["limit"]?.toIntOrNull() ?: 80).coerceIn(1, 200)
+                        writeResponse(
+                            output, 200, "application/json; charset=utf-8",
+                            buildLibraryJson(q, fav, offset, limit).toByteArray(StandardCharsets.UTF_8)
+                        )
+                    }
+                    req.method == "GET" && path == "/api/history" -> {
+                        writeResponse(output, 200, "application/json; charset=utf-8", buildHistoryJson().toByteArray(StandardCharsets.UTF_8))
+                    }
+                    req.method == "GET" && path == "/api/queue" -> {
+                        writeResponse(output, 200, "application/json; charset=utf-8", buildQueueJson().toByteArray(StandardCharsets.UTF_8))
+                    }
+                    req.method == "POST" && path == "/api/queue/add" -> {
+                        val body = parseFlatJsonFields(req.body)
+                        val id = body["id"] ?: ""
+                        val next = body["next"] == "true"
+                        val requestedBy = sanitizeSinger(body["by"])
+                            ?: if (next) "手机插播" else "手机点歌"
+                        val item = engine.libraryIndex.findById(id)
+                        if (item == null) {
+                            writeJsonError(output, 404, "未找到歌曲")
+                        } else {
+                            if (next) {
+                                engine.insertNext(item, requestedBy)
+                            } else {
+                                engine.orderSong(item, requestedBy)
+                            }
+                            writeResponse(output, 200, "application/json; charset=utf-8", """{"ok":true}""".toByteArray(StandardCharsets.UTF_8))
+                        }
+                    }
+                    req.method == "POST" && path == "/api/queue/clear" -> {
+                        engine.queueManager.clearQueue()
+                        writeResponse(output, 200, "application/json; charset=utf-8", """{"ok":true}""".toByteArray(StandardCharsets.UTF_8))
+                    }
+                    req.method == "POST" && path == "/api/queue/top" -> {
+                        val body = parseFlatJsonFields(req.body)
+                        val queueId = body["queueId"]?.toLongOrNull()
+                        if (queueId != null) engine.queueManager.moveToTop(queueId)
+                        writeResponse(output, 200, "application/json; charset=utf-8", """{"ok":true}""".toByteArray(StandardCharsets.UTF_8))
+                    }
+                    req.method == "POST" && path == "/api/queue/remove" -> {
+                        val body = parseFlatJsonFields(req.body)
+                        val queueId = body["queueId"]?.toLongOrNull()
+                        if (queueId != null) engine.queueManager.remove(queueId)
+                        writeResponse(output, 200, "application/json; charset=utf-8", """{"ok":true}""".toByteArray(StandardCharsets.UTF_8))
+                    }
+                    req.method == "POST" && path == "/api/control" -> {
+                        val body = parseFlatJsonFields(req.body)
+                        val action = body["action"] ?: ""
+                        handleControlAction(action)
+                        writeResponse(output, 200, "application/json; charset=utf-8", buildStateJson().toByteArray(StandardCharsets.UTF_8))
+                    }
+                    else -> writeJsonError(output, 404, "Not found")
+                }
+            }
+        } catch (_: Throwable) {
+            runCatching { socket.close() }
+        }
+    }
+
+    private fun sanitizeSinger(raw: String?): String? {
+        if (raw.isNullOrBlank()) return null
+        val cleaned = raw.filter { it.code >= 0x20 && it.code != 0x7F }.trim().take(16)
+        return cleaned.takeIf { it.isNotBlank() }
     }
 
     private fun handleControlAction(action: String) {
@@ -179,14 +233,22 @@ class LanKtvServer(
             "vocalDown" -> engine.setVocalVolume(engine.stagePlayer.vocalVolume - 0.1f)
             "follow" -> engine.switchToFollowSpw()
             "micToggle" -> engine.scorer.setEnabled(!engine.scorer.state.value.enabled)
+            "skipIntro" -> engine.skipIntroOrInterlude()
+            "monitorToggle" -> engine.scorer.setMonitorEnabled(!engine.scorer.state.value.monitorEnabled)
+            "lyricsOffsetUp" -> engine.setLyricsOffsetMs(engine.uiState.value.lyricsOffsetMs + 100L)
+            "lyricsOffsetDown" -> engine.setLyricsOffsetMs(engine.uiState.value.lyricsOffsetMs - 100L)
+            "lyricsOffsetReset" -> engine.setLyricsOffsetMs(0L)
         }
     }
 
     private fun buildStateJson(): String {
         val st = engine.uiState.value
         val score = engine.scoringState.value
-        val pos = engine.effectiveLyricsTimeMs()
-        val line = st.lyrics.lines.getOrNull(st.lyrics.activeLineIndexAt(pos))?.mainText ?: ""
+        val pos = engine.rawPlaybackTimeMs()
+        val lyricPos = engine.effectiveLyricsTimeMs()
+        val line = st.lyrics.lines.getOrNull(st.lyrics.activeLineIndexAt(lyricPos))?.mainText ?: ""
+        val nextLine = st.lyrics.lines.firstOrNull { it.startMs > lyricPos }?.mainText ?: ""
+        val monitorEnabled = engine.scorer.state.value.monitorEnabled
         val queue = engine.queueManager.queue.value
         return buildString {
             append('{')
@@ -205,10 +267,14 @@ class LanKtvServer(
                     AccompanimentMode.AI_SEPARATED -> "AI伴奏"
                 }
             ).append("\",")
-            append("\"masterVolume\":").append((st.masterVolume * 100).toInt()).append(',')
-            append("\"accompanimentVolume\":").append((st.accompanimentVolume * 100).toInt()).append(',')
-            append("\"vocalVolume\":").append((st.vocalVolume * 100).toInt()).append(',')
+            append("\"masterVolume\":").append((st.masterVolume * 100).roundToInt()).append(',')
+            append("\"accompanimentVolume\":").append((st.accompanimentVolume * 100).roundToInt()).append(',')
+            append("\"vocalVolume\":").append((st.vocalVolume * 100).roundToInt()).append(',')
             append("\"currentLine\":\"").append(jsonEscape(line)).append("\",")
+            append("\"nextLine\":\"").append(jsonEscape(nextLine)).append("\",")
+            append("\"canSkipIntro\":").append(st.canSkipIntro).append(',')
+            append("\"monitorEnabled\":").append(monitorEnabled).append(',')
+            append("\"lyricsOffsetMs\":").append(st.lyricsOffsetMs).append(',')
             append("\"queueCount\":").append(queue.size).append(',')
             append("\"micEnabled\":").append(score.enabled).append(',')
             append("\"score\":").append(score.totalScore)
@@ -216,16 +282,26 @@ class LanKtvServer(
         }
     }
 
-    private fun buildLibraryJson(query: String, favoritesOnly: Boolean): String {
+    private fun buildLibraryJson(query: String, favoritesOnly: Boolean, offset: Int, limit: Int): String {
         val lib = engine.libraryIndex.state.value
-        val hits = engine.libraryIndex.search(query, favoritesOnly = favoritesOnly, limit = 80)
+        val matches = engine.libraryIndex.search(query, favoritesOnly = favoritesOnly, limit = Int.MAX_VALUE)
+        val matchedCount = matches.size
+        val page = if (offset >= matchedCount) {
+            emptyList()
+        } else {
+            matches.subList(offset, minOf(offset + limit, matchedCount))
+        }
+        val hasMore = offset + page.size < matchedCount
         return buildString {
             append('{')
             append("\"loading\":").append(lib.loading).append(',')
             append("\"permissionGranted\":").append(lib.permissionGranted).append(',')
             append("\"totalCount\":").append(lib.tracks.size).append(',')
+            append("\"matchedCount\":").append(matchedCount).append(',')
+            append("\"offset\":").append(offset).append(',')
+            append("\"hasMore\":").append(hasMore).append(',')
             append("\"items\":[")
-            hits.forEachIndexed { idx, entry ->
+            page.forEachIndexed { idx, entry ->
                 if (idx > 0) append(',')
                 val t = entry.item
                 append('{')
@@ -235,6 +311,24 @@ class LanKtvServer(
                 append("\"album\":\"").append(jsonEscape(t.album)).append("\",")
                 append("\"durationMs\":").append(t.duration).append(',')
                 append("\"favorite\":").append(t.isFavorite)
+                append('}')
+            }
+            append("]}")
+        }
+    }
+
+    private fun buildHistoryJson(): String {
+        val history = engine.queueManager.history.value.take(50)
+        return buildString {
+            append("{\"items\":[")
+            history.forEachIndexed { idx, record ->
+                if (idx > 0) append(',')
+                append('{')
+                append("\"title\":\"").append(jsonEscape(record.item.title)).append("\",")
+                append("\"artist\":\"").append(jsonEscape(record.item.artist)).append("\",")
+                append("\"id\":\"").append(jsonEscape(record.item.id)).append("\",")
+                append("\"score\":").append(record.score?.finalScore ?: 0).append(',')
+                append("\"rank\":\"").append(jsonEscape(record.score?.rank ?: "")).append("\"")
                 append('}')
             }
             append("]}")
@@ -354,13 +448,20 @@ class LanKtvServer(
             if (pair.isEmpty()) continue
             val eq = pair.indexOf('=')
             if (eq > 0) {
-                val k = URLDecoder.decode(pair.substring(0, eq), StandardCharsets.UTF_8)
-                val v = URLDecoder.decode(pair.substring(eq + 1), StandardCharsets.UTF_8)
+                val k = safeUrlDecode(pair.substring(0, eq))
+                val v = safeUrlDecode(pair.substring(eq + 1))
                 map[k] = v
             }
         }
         return path to map
     }
+
+    private fun safeUrlDecode(value: String): String =
+        try {
+            URLDecoder.decode(value, StandardCharsets.UTF_8)
+        } catch (_: IllegalArgumentException) {
+            value
+        }
 
     private fun discoverLanAddresses(): List<String> {
         val candidates = ArrayList<Pair<Int, String>>()
@@ -369,26 +470,49 @@ class LanKtvServer(
             while (ifaces.hasMoreElements()) {
                 val nif = ifaces.nextElement()
                 if (!nif.isUp || nif.isLoopback || nif.isVirtual) continue
-                val name = nif.displayName.lowercase()
-                if (name.contains("vmware") || name.contains("virtualbox") || name.contains("vethernet") || name.contains("hyper-v")) {
-                    continue
-                }
+                val name = (nif.displayName + " " + nif.name).lowercase()
+                if (isVirtualInterfaceName(name)) continue
                 val addrs = nif.inetAddresses
                 while (addrs.hasMoreElements()) {
                     val addr = addrs.nextElement()
                     if (addr is Inet4Address && !addr.isLoopbackAddress && !addr.isLinkLocalAddress) {
                         val ip = addr.hostAddress
-                        val priority = when {
-                            ip.startsWith("192.168.") -> 0
-                            ip.startsWith("10.") -> 1
-                            else -> 2
-                        }
-                        candidates += priority to ip
+                        if (isVirtualOrCgnatAddress(ip)) continue
+                        candidates += addressPriority(ip) to ip
                     }
                 }
             }
         }
         return candidates.sortedBy { it.first }.map { it.second }.distinct()
+    }
+
+    private fun isVirtualInterfaceName(name: String): Boolean {
+        val blocked = listOf(
+            "vmware", "virtualbox", "vethernet", "hyper-v", "wintun", "utun", "meta",
+            "clash", "mihomo", "sing-box", "singbox", "tailscale", "zerotier", "wireguard",
+            "tap", "docker", "wsl", "bluetooth"
+        )
+        return blocked.any { name.contains(it) }
+    }
+
+    private fun isVirtualOrCgnatAddress(ip: String): Boolean {
+        if (ip.startsWith("198.18.") || ip.startsWith("198.19.")) return true
+        // 100.64.0.0/10 (CGNAT, also used by Tailscale)
+        if (ip.startsWith("100.")) {
+            val second = ip.split('.').getOrNull(1)?.toIntOrNull() ?: -1
+            if (second in 64..127) return true
+        }
+        return false
+    }
+
+    private fun addressPriority(ip: String): Int = when {
+        ip.startsWith("192.168.") -> 0
+        ip.startsWith("172.") -> {
+            val second = ip.split('.').getOrNull(1)?.toIntOrNull() ?: -1
+            if (second in 16..31) 1 else 4
+        }
+        ip.startsWith("10.") -> 2
+        else -> 3
     }
 
     override fun close() {
@@ -409,12 +533,46 @@ class LanKtvServer(
             return out
         }
 
+        /** Single-pass JSON string unescape: handles \" \\ \/ \b \f \n \r \t and \uXXXX. */
         private fun unescapeJson(raw: String): String {
-            return raw.replace("\\\"", "\"")
-                .replace("\\\\", "\\")
-                .replace("\\n", "\n")
-                .replace("\\r", "\r")
-                .replace("\\t", "\t")
+            if (raw.indexOf('\\') < 0) return raw
+            val sb = StringBuilder(raw.length)
+            var i = 0
+            while (i < raw.length) {
+                val ch = raw[i]
+                if (ch != '\\' || i == raw.length - 1) {
+                    sb.append(ch)
+                    i++
+                    continue
+                }
+                when (val esc = raw[i + 1]) {
+                    '"' -> { sb.append('"'); i += 2 }
+                    '\\' -> { sb.append('\\'); i += 2 }
+                    '/' -> { sb.append('/'); i += 2 }
+                    'b' -> { sb.append('\b'); i += 2 }
+                    'f' -> { sb.append('\u000C'); i += 2 }
+                    'n' -> { sb.append('\n'); i += 2 }
+                    'r' -> { sb.append('\r'); i += 2 }
+                    't' -> { sb.append('\t'); i += 2 }
+                    'u' -> {
+                        if (i + 6 <= raw.length) {
+                            val code = raw.substring(i + 2, i + 6).toIntOrNull(16)
+                            if (code != null) {
+                                sb.append(code.toChar())
+                                i += 6
+                            } else {
+                                sb.append(esc)
+                                i += 2
+                            }
+                        } else {
+                            sb.append(esc)
+                            i += 2
+                        }
+                    }
+                    else -> { sb.append(esc); i += 2 }
+                }
+            }
+            return sb.toString()
         }
 
         internal fun jsonEscape(text: String): String {
@@ -436,120 +594,31 @@ class LanKtvServer(
             return sb.toString()
         }
 
-        private val MOBILE_WEB_HTML = """
+        private const val REMOTE_APP_RESOURCE = "/ktv/remote_app.html"
+
+        private val REMOTE_APP_HTML_FALLBACK = """
 <!DOCTYPE html>
 <html lang="zh-CN">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
-<title>SaltKTV 手机点歌台</title>
-<style>
-  :root{--bg:#0b0e17;--card:#141928;--accent:#ff3b7f;--cyan:#22d3ee;--text:#f8fafc;--muted:#94a3b8;}
-  *{box-sizing:border-box;margin:0;padding:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;}
-  body{background:var(--bg);color:var(--text);padding:14px;padding-bottom:84px;}
-  .now{background:linear-gradient(135deg,#1d1633,#141928);border:1px solid #2b2745;border-radius:16px;padding:14px;margin-bottom:14px;}
-  .title{font-size:18px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
-  .sub{font-size:13px;color:var(--muted);margin-top:3px;}
-  .lyric{font-size:14px;color:var(--cyan);margin-top:8px;min-height:20px;}
-  .controls{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-top:12px;}
-  button{border:none;border-radius:10px;padding:10px 8px;background:#1f273d;color:var(--text);font-size:13px;font-weight:600;cursor:pointer;}
-  button.primary{background:linear-gradient(135deg,#ff3b7f,#fb7185);color:#fff;}
-  button.active{background:#0e7490;color:#fff;}
-  .tabs{display:flex;gap:8px;margin-bottom:10px;}
-  .tabs button{flex:1;}
-  .search{display:flex;gap:8px;margin-bottom:12px;}
-  input{flex:1;padding:11px 14px;border-radius:12px;border:1px solid #2b344d;background:var(--card);color:var(--text);font-size:15px;outline:none;}
-  .list{display:flex;flex-direction:column;gap:8px;}
-  .row{background:var(--card);border:1px solid #20283e;border-radius:12px;padding:11px 12px;display:flex;align-items:center;justify-content:space-between;gap:10px;}
-  .info{min-width:0;flex:1;}
-  .s-name{font-size:15px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
-  .s-meta{font-size:12px;color:var(--muted);margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
-  .acts{display:flex;gap:6px;flex-shrink:0;}
-  .acts button{padding:7px 11px;font-size:12px;}
-  .toast{position:fixed;bottom:18px;left:50%;transform:translateX(-50%);background:#1e293b;border:1px solid #38bdf8;color:#fff;padding:8px 16px;border-radius:999px;font-size:13px;display:none;}
-</style>
-</head>
-<body>
-<div class="now">
-  <div class="title" id="nowTitle">加载中...</div>
-  <div class="sub" id="nowSub">SaltKTV 无线遥控台</div>
-  <div class="lyric" id="nowLyric"></div>
-  <div class="controls">
-    <button class="primary" onclick="ctrl('toggle')" id="btnPlay">播放/暂停</button>
-    <button onclick="ctrl('next')">切歌</button>
-    <button onclick="ctrl('replay')">重唱</button>
-    <button onclick="ctrl('vocal')" id="btnVocal">原唱/伴奏</button>
-    <button onclick="ctrl('pitchDown')">降调 -1</button>
-    <button onclick="ctrl('pitchReset')" id="btnPitch">原调 0</button>
-    <button onclick="ctrl('pitchUp')">升调 +1</button>
-    <button onclick="ctrl('micToggle')" id="btnMic">麦克风</button>
-  </div>
-</div>
-
-<div class="tabs">
-  <button id="tabLib" class="active" onclick="switchTab('lib')">曲库点歌</button>
-  <button id="tabFav" onclick="switchTab('fav')">我的收藏</button>
-  <button id="tabQueue" onclick="switchTab('queue')">已点歌单 (<span id="qCount">0</span>)</button>
-</div>
-
-<div class="search" id="searchWrap">
-  <input id="q" placeholder="搜索歌名 / 歌手 / 拼音首字母 (如 zjl / qhc)" oninput="debouncedSearch()">
-</div>
-
-<div class="list" id="list"></div>
-<div class="toast" id="toast"></div>
-
-<script>
-let mode='lib', timer=null;
-function toast(msg){const el=document.getElementById('toast');el.textContent=msg;el.style.display='block';setTimeout(()=>el.style.display='none',1800);}
-async function api(url,body){const opt=body?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}:{};const r=await fetch(url,opt);return r.json();}
-async function ctrl(action){await api('/api/control',{action});refreshState();}
-function switchTab(t){
-  mode=t;
-  document.getElementById('tabLib').className=t==='lib'?'active':'';
-  document.getElementById('tabFav').className=t==='fav'?'active':'';
-  document.getElementById('tabQueue').className=t==='queue'?'active':'';
-  document.getElementById('searchWrap').style.display=(t==='queue')?'none':'flex';
-  loadList();
-}
-function debouncedSearch(){clearTimeout(timer);timer=setTimeout(loadList,180);}
-async function orderSong(id,next){await api('/api/queue/add',{id,next});toast(next?'已设为下一首':'已加入已点歌单');refreshState();if(mode==='queue')loadList();}
-async function pinTop(queueId){await api('/api/queue/top',{queueId});toast('已顶歌到第一位');loadList();}
-async function delQueue(queueId){await api('/api/queue/remove',{queueId});loadList();refreshState();}
-async function loadList(){
-  const box=document.getElementById('list');
-  if(mode==='queue'){
-    const data=await api('/api/queue');
-    if(!data.queue.length){box.innerHTML='<div class="row"><div class="s-meta">已点歌单为空，去曲库点一首吧</div></div>';return;}
-    box.innerHTML=data.queue.map((x,i)=>`<div class="row"><div class="info"><div class="s-name">${'$'}{i+1}. ${'$'}{esc(x.title)}</div><div class="s-meta">${'$'}{esc(x.artist)} · ${'$'}{esc(x.by)}</div></div><div class="acts"><button onclick="pinTop(${'$'}{x.queueId})">顶歌</button><button onclick="delQueue(${'$'}{x.queueId})">移除</button></div></div>`).join('');
-    return;
-  }
-  const q=encodeURIComponent(document.getElementById('q').value||'');
-  const fav=mode==='fav'?'1':'0';
-  const data=await api('/api/library?q='+q+'&fav='+fav);
-  if(!data.permissionGranted){box.innerHTML='<div class="row"><div class="s-meta">请在 SPW 授予插件“读取曲库”权限</div></div>';return;}
-  if(!data.items.length){box.innerHTML='<div class="row"><div class="s-meta">没有找到匹配的歌曲</div></div>';return;}
-  box.innerHTML=data.items.map(s=>`<div class="row"><div class="info"><div class="s-name">${'$'}{esc(s.title)}</div><div class="s-meta">${'$'}{esc(s.artist)}${'$'}{s.album?' · '+esc(s.album):''}</div></div><div class="acts"><button onclick="orderSong('${'$'}{escAttr(s.id)}',true)">插播</button><button class="primary" onclick="orderSong('${'$'}{escAttr(s.id)}',false)">点歌</button></div></div>`).join('');
-}
-async function refreshState(){
-  try{
-    const s=await api('/api/state');
-    document.getElementById('nowTitle').textContent=s.title||'未在播放';
-    document.getElementById('nowSub').textContent=(s.artist?s.artist+' · ':'')+(s.mode==='STAGE_ENGINE'?'KTV 独立舞台':'SPW 跟唱同步')+(s.micEnabled?' · 评分 '+s.score:'');
-    document.getElementById('nowLyric').textContent=s.currentLine||'';
-    document.getElementById('btnPlay').textContent=s.playing?'暂停':'继续';
-    document.getElementById('btnVocal').textContent=s.accompanimentLabel||'原唱';
-    document.getElementById('btnPitch').textContent='调性 '+(s.pitchSemitones>0?'+':'')+s.pitchSemitones;
-    document.getElementById('btnMic').textContent=s.micEnabled?'麦:开':'麦:关';
-    document.getElementById('qCount').textContent=s.queueCount;
-  }catch(e){}
-}
-function esc(v){return String(v||'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));}
-function escAttr(v){return String(v||'').replace(/['\\]/g,'\\$&');}
-refreshState();loadList();setInterval(refreshState,1200);
-</script>
+<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SaltKTV 手机点歌台</title></head>
+<body style="margin:0;padding:24px;background:#080a11;color:#f8fafc;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif">
+<h1 style="margin:0 0 10px;font-size:20px">SaltKTV</h1>
+<p style="margin:0;color:#94a3b8;font-size:14px">点歌页面资源缺失，请重新安装 SaltKTV 插件。</p>
 </body>
 </html>
 """.trimIndent()
+
+        /** Loaded once from plugin resources; falls back to a minimal offline-safe page. */
+        private val REMOTE_APP_HTML: ByteArray by lazy {
+            val fromResource = runCatching {
+                LanKtvServer::class.java.getResourceAsStream(REMOTE_APP_RESOURCE)?.use { it.readBytes() }
+            }.getOrNull()
+            if (fromResource != null && fromResource.isNotEmpty()) {
+                fromResource
+            } else {
+                REMOTE_APP_HTML_FALLBACK.toByteArray(StandardCharsets.UTF_8)
+            }
+        }
+
+        private fun remoteAppHtmlBytes(): ByteArray = REMOTE_APP_HTML
     }
 }

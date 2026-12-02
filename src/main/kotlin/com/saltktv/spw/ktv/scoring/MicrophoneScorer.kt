@@ -20,6 +20,7 @@ import javax.sound.sampled.DataLine
 import javax.sound.sampled.TargetDataLine
 import kotlin.concurrent.thread
 import kotlin.concurrent.withLock
+import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
@@ -47,6 +48,7 @@ data class LiveScoringState(
     val micGain: Float = 1.6f,
     val noiseGate: Float = 0.008f,
     val monitorVolume: Float = 0.85f,
+    val reverbLevel: Float = 0.20f,
     val micRms: Float = 0f,
     val isSinging: Boolean = false,
     val detectedMidi: Float? = null,
@@ -66,8 +68,8 @@ data class LiveScoringState(
 /**
  * Captures microphone audio via SPW's native BASS_WASAPI (10 ms event-driven shared WASAPI,
  * falling back to BASS_RecordStart 5 ms and JavaSound), runs real-time YIN pitch scoring,
- * feeds [micSampleSink] at 44.1 kHz, and plays ultra-low-latency (~12-20 ms) dry Ear-Return
- * directly through the active output device.
+ * feeds [micSampleSink] at 44.1 kHz, and plays ultra-low-latency (~12-20 ms) Ear-Return
+ * with real-time KTV vocal DSP directly through the active output device.
  */
 class MicrophoneScorer(
     private val bassProvider: () -> BassNative?,
@@ -77,12 +79,16 @@ class MicrophoneScorer(
     private val activeLineSupplier: () -> KaraokeLine?,
     private val isPlayingSupplier: () -> Boolean,
     private val pitchShiftSupplier: () -> Float,
-    private val micSampleSink: ((FloatArray, Int) -> Unit)? = null
+    private val micSampleSink: ((FloatArray, Int) -> Unit)? = null,
+    private val audioPositionSupplier: () -> Long = positionSupplier
 ) : AutoCloseable {
 
     private val lock = Any()
     private val _state = MutableStateFlow(LiveScoringState(availableDevices = listInputDevices()))
     val state: StateFlow<LiveScoringState> = _state.asStateFlow()
+
+    @Volatile
+    private var closed = false
 
     @Volatile
     private var running = false
@@ -122,13 +128,28 @@ class MicrophoneScorer(
     @Volatile
     private var referenceTrack: ReferencePitchTrack? = null
 
-    // Tight zero-delay ring buffer for Ear-Return (max 20 ms cap -> ~12-20 ms total latency)
+    @Volatile
+    private var isolatedReferenceTrack: Boolean = false
+
+    // Ring buffer for Ear-Return (max 28 ms cap, 10 ms trim target)
     private val monitorLock = ReentrantLock()
     private val monitorRing = FloatArray(8192)
     private var monReadIdx = 0
     private var monWriteIdx = 0
     private var monAvailable = 0
     private var monLastSample = 0f
+
+    // Real-time KTV Ear-Return DSP state (zero allocation in audio callback, guarded by monitorLock)
+    private var monHpPrevIn = 0f
+    private var monHpPrevOut = 0f
+    private var monEnv = 0f
+    private var monGateGain = 0f
+    private val monRevBufL = FloatArray(8192)
+    private val monRevBufR = FloatArray(8192)
+    private var monRevIdxL = 0
+    private var monRevIdxR = 0
+    private var monRevLpL = 0f
+    private var monRevLpR = 0f
 
     // Resampling state for callback thread (no allocations per callback)
     private var inScratch = FloatArray(4096)
@@ -142,10 +163,11 @@ class MicrophoneScorer(
     private var yinPhase = 0.0
     private var yinPrevSample = 0f
 
-    // Analysis ring (22,050 Hz downsampled for YIN)
+    // Analysis ring (22,050 Hz downsampled for YIN, O(1) circular write)
     private val analysisLock = ReentrantLock()
     private val analysisCondition = analysisLock.newCondition()
     private val yinRing = FloatArray(1024)
+    private var yinWriteIdx = 0
     private var samplesSinceAnalysis = 0
     private var pendingAnalysis = false
 
@@ -157,6 +179,14 @@ class MicrophoneScorer(
     private var combo = 0
     private var bestCombo = 0
     private var gradedLines = 0
+    private var accurateStreakFrames = 0
+    private var missStreakFrames = 0
+
+    // 3-frame median filter for live detected MIDI
+    private var midiHist0 = 0f
+    private var midiHist1 = 0f
+    private var midiHist2 = 0f
+    private var midiHistCount = 0
 
     private var trackedLineStartMs: Long = -1L
     private var lineSamples = 0
@@ -170,9 +200,14 @@ class MicrophoneScorer(
         return devices
     }
 
-    fun setReferenceTrack(track: ReferencePitchTrack?) {
+    fun hasIsolatedReferenceTrack(): Boolean = synchronized(lock) {
+        referenceTrack != null && isolatedReferenceTrack
+    }
+
+    fun setReferenceTrack(track: ReferencePitchTrack?, isIsolatedStem: Boolean = false) {
         synchronized(lock) {
             referenceTrack = track
+            isolatedReferenceTrack = track != null && (isIsolatedStem || track.fromIsolatedVocals)
             _state.value = _state.value.copy(hasReferenceMelody = track != null)
         }
     }
@@ -203,6 +238,12 @@ class MicrophoneScorer(
             combo = 0
             bestCombo = 0
             gradedLines = 0
+            accurateStreakFrames = 0
+            missStreakFrames = 0
+            midiHist0 = 0f
+            midiHist1 = 0f
+            midiHist2 = 0f
+            midiHistCount = 0
             trackedLineStartMs = -1L
             lineSamples = 0
             lineScoreAccum = 0.0
@@ -218,14 +259,28 @@ class MicrophoneScorer(
         }
     }
 
+    private fun computeCoverageWeightedPitchAccLocked(): Double {
+        if (totalVoicedSamples <= 0) return 0.0
+        val rawPitchAcc = (totalAccurateSum / totalVoicedSamples) * 100.0
+        val coverage = if (totalLyricActiveWindows > 0) {
+            (totalLyricSungWindows.toDouble() / totalLyricActiveWindows).coerceIn(0.0, 1.0)
+        } else {
+            0.0
+        }
+        val sampleRamp = (totalVoicedSamples / 8.0).coerceIn(0.0, 1.0)
+        val coverageWeight = if (totalLyricActiveWindows >= 16) {
+            (coverage / 0.35).coerceIn(0.0, 1.0) * sampleRamp
+        } else {
+            sampleRamp
+        }
+        return rawPitchAcc * coverageWeight
+    }
+
     fun buildSummary(): SongScoreSummary {
         synchronized(lock) {
             finalizePendingLineLocked()
-            val pitchAcc = if (totalVoicedSamples > 0) {
-                ((totalAccurateSum / totalVoicedSamples) * 100.0).roundToInt().coerceIn(0, 100)
-            } else {
-                0
-            }
+            val weightedPitchAcc = computeCoverageWeightedPitchAccLocked()
+            val pitchAcc = weightedPitchAcc.roundToInt().coerceIn(0, 100)
             val rhythmPct = if (totalLyricActiveWindows > 0) {
                 ((totalLyricSungWindows.toDouble() / totalLyricActiveWindows) * 100.0).roundToInt().coerceIn(0, 100)
             } else {
@@ -234,9 +289,9 @@ class MicrophoneScorer(
             val score = if (totalVoicedSamples == 0 && totalLyricSungWindows == 0) {
                 0
             } else if (referenceTrack != null && totalVoicedSamples > 0) {
-                (pitchAcc * 0.72 + rhythmPct * 0.28).roundToInt().coerceIn(0, 100)
+                (weightedPitchAcc * 0.72 + rhythmPct * 0.28).roundToInt().coerceIn(0, 100)
             } else {
-                (rhythmPct * 0.75 + pitchAcc * 0.25).roundToInt().coerceIn(0, 100)
+                (rhythmPct * 0.75 + weightedPitchAcc * 0.25).roundToInt().coerceIn(0, 100)
             }
             val rank = when {
                 score >= 95 -> "SSS"
@@ -258,24 +313,32 @@ class MicrophoneScorer(
     }
 
     fun setDeviceName(name: String) {
-        val wasEnabled = _state.value.enabled
-        _state.value = _state.value.copy(selectedDeviceName = name)
-        if (wasEnabled) {
+        val shouldRestart = synchronized(lock) {
+            if (closed) return
+            val wasEnabled = _state.value.enabled
+            _state.value = _state.value.copy(selectedDeviceName = name)
+            wasEnabled
+        }
+        if (shouldRestart) {
             stop()
-            start()
+            val canStart = synchronized(lock) { !closed }
+            if (canStart) start()
         }
     }
 
     fun setMonitorEnabled(enabled: Boolean) {
-        _state.value = _state.value.copy(monitorEnabled = enabled)
-        if (enabled) {
-            if (!running) {
-                start()
+        synchronized(lock) {
+            if (closed) return
+            _state.value = _state.value.copy(monitorEnabled = enabled)
+            if (enabled) {
+                if (!running) {
+                    start()
+                } else {
+                    ensureMonitorOutputActiveLocked()
+                }
             } else {
-                ensureMonitorOutputActive()
+                stopMonitorOutputLocked()
             }
-        } else {
-            stopMonitorOutput()
         }
     }
 
@@ -291,23 +354,35 @@ class MicrophoneScorer(
         _state.value = _state.value.copy(monitorVolume = vol.coerceIn(0f, 1.5f))
     }
 
+    fun setReverbLevel(level: Float) {
+        _state.value = _state.value.copy(reverbLevel = level.coerceIn(0f, 0.8f))
+    }
+
     fun setEnabled(enabled: Boolean) {
         if (enabled) start() else stop()
     }
 
     fun rebindMonitorOutputDevice() {
-        if (!running || !_state.value.monitorEnabled) return
-        stopMonitorOutput()
-        ensureMonitorOutputActive()
+        synchronized(lock) {
+            if (closed || !running || !_state.value.monitorEnabled) return
+            stopMonitorOutputLocked()
+            ensureMonitorOutputActiveLocked()
+        }
     }
 
     fun start() {
         synchronized(lock) {
-            if (running) return
+            if (closed || running) return
             running = true
             monResamplePhase = 0.0
             recPhase = 0.0
             yinPhase = 0.0
+            analysisLock.withLock {
+                yinRing.fill(0f)
+                yinWriteIdx = 0
+                samplesSinceAnalysis = 0
+                pendingAnalysis = false
+            }
             _state.value = _state.value.copy(
                 enabled = true,
                 errorMessage = null,
@@ -318,7 +393,7 @@ class MicrophoneScorer(
             }
 
             if (_state.value.monitorEnabled) {
-                ensureMonitorOutputActive()
+                ensureMonitorOutputActiveLocked()
             }
 
             val wasapi = wasapiProvider()
@@ -348,7 +423,7 @@ class MicrophoneScorer(
             analysisThread = null
             stopWasapiCapture()
             stopBassRecording()
-            stopMonitorOutput()
+            stopMonitorOutputLocked()
             _state.value = _state.value.copy(
                 enabled = false,
                 micRms = 0f,
@@ -420,16 +495,18 @@ class MicrophoneScorer(
     }
 
     private fun startBassRecording(bass: BassNative): Boolean {
+        var deviceInited = false
         return runCatching {
             val devices = bass.listRecordDevices()
             val selectedName = _state.value.selectedDeviceName
             val chosen = devices.firstOrNull { it.name == selectedName }
-                ?: devices.firstOrNull { !it.isDefault }
+                ?: devices.firstOrNull { it.isDefault }
                 ?: devices.firstOrNull()
             val devIndex = chosen?.index ?: -1
             if (!bass.initRecordDevice(devIndex)) {
                 return false
             }
+            deviceInited = true
             val hwRate = bass.getHardwareSampleRate()
             var usedRate = hwRate
             var rchan = bass.startRecording(hwRate, 1, recordStub, MemorySegment.ofAddress(1L), periodMs = 5)
@@ -438,6 +515,7 @@ class MicrophoneScorer(
                 if (rchan != 0) usedRate = 44100
             }
             if (rchan == 0) {
+                runCatching { bass.freeRecordDevice() }
                 return false
             }
             captureRate = usedRate
@@ -448,6 +526,10 @@ class MicrophoneScorer(
                 errorMessage = null
             )
             true
+        }.onFailure {
+            if (deviceInited && activeRecordChannel == 0) {
+                runCatching { bass.freeRecordDevice() }
+            }
         }.getOrDefault(false)
     }
 
@@ -461,19 +543,30 @@ class MicrophoneScorer(
         }
     }
 
-    private fun ensureMonitorOutputActive() {
+    private fun ensureMonitorOutputActiveLocked() {
+        if (closed || !running) return
         if (coreAudioMonitor != null) return
         val bass = bassProvider()
         if (bass != null && activeMonitorChannel != 0 && bass.isActive(activeMonitorChannel) == BassNative.BASS_ACTIVE_PLAYING) {
             return
         }
-        stopMonitorOutput()
+        stopMonitorOutputLocked()
 
         monitorLock.withLock {
             monReadIdx = 0
             monWriteIdx = 0
             monAvailable = 0
             monLastSample = 0f
+            monHpPrevIn = 0f
+            monHpPrevOut = 0f
+            monEnv = 0f
+            monGateGain = 0f
+            monRevBufL.fill(0f)
+            monRevBufR.fill(0f)
+            monRevIdxL = 0
+            monRevIdxR = 0
+            monRevLpL = 0f
+            monRevLpR = 0f
         }
 
         val target = targetOutputDeviceSupplier()
@@ -481,7 +574,17 @@ class MicrophoneScorer(
         // 1. Direct Windows CoreAudio COM shared event-driven WASAPI (~10 ms).
         //    Never use BASS_WASAPI_Init on output because basswasapi.dll puts BASS_Init on the same
         //    device into BASS_ACTIVE_PAUSED_DEVICE (4) and blocks BASS_ChannelPlay with BASS_ERROR_START (9).
-        val coreMon = WasapiCoreAudioMonitor.tryStart(target?.driver) { seg, frames, chans ->
+        val coreMon = WasapiCoreAudioMonitor.tryStart(
+            endpointId = target?.driver,
+            onDeviceLost = {
+                if (!closed && running) {
+                    thread(isDaemon = true, name = "SaltKTV-MonRebind") {
+                        runCatching { Thread.sleep(120L) }
+                        rebindMonitorOutputDevice()
+                    }
+                }
+            }
+        ) { seg, frames, chans ->
             fillMonitorOutputFrames(seg, frames, chans)
         }
         if (coreMon != null) {
@@ -515,7 +618,7 @@ class MicrophoneScorer(
         }
     }
 
-    private fun stopMonitorOutput() {
+    private fun stopMonitorOutputLocked() {
         val core = coreAudioMonitor
         coreAudioMonitor = null
         if (core != null) {
@@ -574,8 +677,8 @@ class MicrophoneScorer(
                 monCount = outN
             }
 
-            val maxCap = (mRate * 0.012).toInt().coerceAtLeast(384) // 12ms hard ceiling
-            val trimTarget = (mRate * 0.004).toInt().coerceAtLeast(128) // 4ms target cushion
+            val maxCap = (mRate * 0.028).toInt().coerceAtLeast(1024) // ~28ms ceiling
+            val trimTarget = (mRate * 0.010).toInt().coerceAtLeast(384) // ~10ms target cushion
             monitorLock.withLock {
                 for (i in 0 until monCount) {
                     if (monAvailable >= monitorRing.size) {
@@ -621,19 +724,20 @@ class MicrophoneScorer(
             }
         }
 
-        // 3. Downsample to 22,050 Hz for YIN pitch scoring
+        // 3. Downsample to 22,050 Hz for YIN pitch scoring (O(1) circular buffer write)
         analysisLock.withLock {
             val step = inFreq.toDouble() / 22050.0
             var phase = yinPhase
             val prev = yinPrevSample
+            val ringLen = yinRing.size
             while (phase < count) {
                 val idx0 = phase.toInt()
                 val frac = (phase - idx0).toFloat()
                 val s0 = if (idx0 == 0) prev else gainedScratch[idx0 - 1]
                 val s1 = gainedScratch[idx0]
                 val s = s0 + (s1 - s0) * frac
-                System.arraycopy(yinRing, 1, yinRing, 0, yinRing.size - 1)
-                yinRing[yinRing.size - 1] = s
+                yinRing[yinWriteIdx] = s
+                yinWriteIdx = (yinWriteIdx + 1) % ringLen
                 samplesSinceAnalysis++
                 if (samplesSinceAnalysis >= 512) {
                     samplesSinceAnalysis = 0
@@ -657,7 +761,12 @@ class MicrophoneScorer(
                 }
                 if (!running) return
                 pendingAnalysis = false
-                System.arraycopy(yinRing, 0, snapshot, 0, 1024)
+                val w = yinWriteIdx
+                val firstLen = yinRing.size - w
+                System.arraycopy(yinRing, w, snapshot, 0, firstLen)
+                if (w > 0) {
+                    System.arraycopy(yinRing, 0, snapshot, firstLen, w)
+                }
             }
             val gate = _state.value.noiseGate
             val rms = computeRms(snapshot)
@@ -715,10 +824,17 @@ class MicrophoneScorer(
             val hopFrames = 256
             val readBytes = ByteArray(hopFrames * chosenChannels * 2)
             val floatBuf = FloatArray(hopFrames)
+            var emptyReads = 0
 
             while (running) {
                 val read = targetLine.read(readBytes, 0, readBytes.size)
-                if (read <= 0) continue
+                if (read <= 0) {
+                    emptyReads++
+                    if (emptyReads >= 100) break
+                    runCatching { Thread.sleep(5L) }
+                    continue
+                }
+                emptyReads = 0
                 val frames = read / (chosenChannels * 2)
                 for (f in 0 until frames) {
                     val base = f * chosenChannels * 2
@@ -744,72 +860,123 @@ class MicrophoneScorer(
                 targetLine?.stop()
                 targetLine?.close()
             }
+            if (!running) {
+                synchronized(lock) {
+                    stopMonitorOutputLocked()
+                }
+            }
         }
     }
 
     private fun processFrameScore(rms: Float, singing: Boolean, detectedMidi: Float?) {
         val posMs = positionSupplier()
+        val audioPosMs = audioPositionSupplier()
         val line = activeLineSupplier()
         val playing = isPlayingSupplier()
         val pitchShift = pitchShiftSupplier()
 
         synchronized(lock) {
-            val targetMidi = if (playing) referenceTrack?.targetMidiAt(posMs, pitchShift) else null
+            val targetMidi = if (playing) referenceTrack?.targetMidiAt(audioPosMs, pitchShift) else null
+            val smoothedMidi = if (singing && detectedMidi != null) {
+                midiHist0 = midiHist1
+                midiHist1 = midiHist2
+                midiHist2 = detectedMidi
+                midiHistCount = (midiHistCount + 1).coerceAtMost(3)
+                if (midiHistCount >= 3) medianOfThree(midiHist0, midiHist1, midiHist2) else detectedMidi
+            } else {
+                midiHistCount = 0
+                null
+            }
+
             var dev: Float? = null
             var accurate = false
 
-            if (playing && line != null) {
-                if (trackedLineStartMs != line.startMs) {
+            if (playing && (line != null || referenceTrack != null)) {
+                if (line != null && trackedLineStartMs != line.startMs) {
                     finalizePendingLineLocked()
                     trackedLineStartMs = line.startMs
                 }
 
-                val inLineWindow = posMs in line.startMs..line.endMs
-                if (inLineWindow) {
+                val inLineWindow = if (line != null) {
+                    posMs in line.startMs..line.endMs
+                } else {
+                    targetMidi != null
+                }
+
+                if (inLineWindow || targetMidi != null) {
                     totalLyricActiveWindows++
                     if (singing) {
                         totalLyricSungWindows++
                     }
                 }
 
-                if (singing && detectedMidi != null) {
-                    val frameAccuracy: Double
+                if (singing && smoothedMidi != null) {
                     if (targetMidi != null) {
-                        val diff = YinPitchDetector.octaveFoldedSemitoneDiff(detectedMidi, targetMidi)
+                        val diff = YinPitchDetector.octaveFoldedSemitoneDiff(smoothedMidi, targetMidi)
                         dev = diff
                         val absDiff = abs(diff)
-                        frameAccuracy = when {
+                        val frameAccuracy = when {
                             absDiff <= 0.8f -> 1.0
                             absDiff <= 3.5f -> (1.0 - (absDiff - 0.8) / 2.7).coerceIn(0.15, 1.0)
                             else -> 0.10
                         }
                         accurate = absDiff <= 1.25f
-                    } else {
-                        frameAccuracy = if (inLineWindow) 0.85 else 0.55
-                        accurate = inLineWindow
+                        totalVoicedSamples++
+                        totalAccurateSum += frameAccuracy
+                        lineSamples++
+                        lineScoreAccum += frameAccuracy
+
+                        if (accurate) {
+                            missStreakFrames = 0
+                            accurateStreakFrames++
+                            if (accurateStreakFrames >= COMBO_CADENCE_FRAMES) {
+                                accurateStreakFrames = 0
+                                combo++
+                                if (combo > bestCombo) bestCombo = combo
+                            }
+                        } else if (absDiff > 2.2f) {
+                            accurateStreakFrames = 0
+                            missStreakFrames++
+                            if (missStreakFrames >= MISS_RESET_FRAMES) {
+                                combo = 0
+                            }
+                        }
+                    } else if (referenceTrack == null && inLineWindow) {
+                        // Fallback lyric-window activity scoring only when no reference melody exists
+                        val frameAccuracy = 0.85
+                        accurate = true
+                        totalVoicedSamples++
+                        totalAccurateSum += frameAccuracy
+                        lineSamples++
+                        lineScoreAccum += frameAccuracy
+
+                        missStreakFrames = 0
+                        accurateStreakFrames++
+                        if (accurateStreakFrames >= COMBO_CADENCE_FRAMES) {
+                            accurateStreakFrames = 0
+                            combo++
+                            if (combo > bestCombo) bestCombo = combo
+                        }
                     }
-
-                    totalVoicedSamples++
-                    totalAccurateSum += frameAccuracy
-                    lineSamples++
-                    lineScoreAccum += frameAccuracy
-
-                    if (accurate) {
-                        combo++
-                        if (combo > bestCombo) bestCombo = combo
-                    } else if (targetMidi != null && abs(dev ?: 0f) > 2.2f) {
+                    // When referenceTrack != null && targetMidi == null (unpitched breath / interlude),
+                    // do not award free 0.85 pitch accuracy or combo.
+                } else if (targetMidi != null) {
+                    // Silent during an active reference melody note
+                    accurateStreakFrames = 0
+                    missStreakFrames++
+                    if (missStreakFrames >= SILENT_MISS_RESET_FRAMES) {
                         combo = 0
                     }
                 }
             }
 
             if (playing) {
-                val ribbonUser = if (singing && detectedMidi != null) {
-                    if (targetMidi != null) YinPitchDetector.foldToNearestOctave(detectedMidi, targetMidi) else detectedMidi
+                val ribbonUser = if (singing && smoothedMidi != null) {
+                    if (targetMidi != null) YinPitchDetector.foldToNearestOctave(smoothedMidi, targetMidi) else smoothedMidi
                 } else null
                 ribbonBuffer.addLast(
                     PitchRibbonPoint(
-                        positionMs = posMs,
+                        positionMs = audioPosMs,
                         userMidi = ribbonUser,
                         targetMidi = targetMidi,
                         accurate = accurate
@@ -820,24 +987,22 @@ class MicrophoneScorer(
                 }
             }
 
-            val pitchAcc = if (totalVoicedSamples > 0) {
-                (totalAccurateSum / totalVoicedSamples) * 100.0
-            } else 0.0
+            val weightedPitchAcc = computeCoverageWeightedPitchAccLocked()
             val rhythmPct = if (totalLyricActiveWindows > 0) {
                 (totalLyricSungWindows.toDouble() / totalLyricActiveWindows) * 100.0
             } else 0.0
             val liveScore = when {
                 totalVoicedSamples == 0 && totalLyricSungWindows == 0 -> 0
                 referenceTrack != null && totalVoicedSamples > 0 ->
-                    (pitchAcc * 0.72 + rhythmPct * 0.28).roundToInt().coerceIn(0, 100)
+                    (weightedPitchAcc * 0.72 + rhythmPct * 0.28).roundToInt().coerceIn(0, 100)
                 else ->
-                    (rhythmPct * 0.75 + pitchAcc * 0.25).roundToInt().coerceIn(0, 100)
+                    (rhythmPct * 0.75 + weightedPitchAcc * 0.25).roundToInt().coerceIn(0, 100)
             }
 
             _state.value = _state.value.copy(
                 micRms = rms,
                 isSinging = singing,
-                detectedMidi = if (singing) detectedMidi else null,
+                detectedMidi = smoothedMidi,
                 targetMidi = targetMidi,
                 semitoneDeviation = dev,
                 totalScore = liveScore,
@@ -849,22 +1014,38 @@ class MicrophoneScorer(
     }
 
     private fun finalizePendingLineLocked() {
-        if (trackedLineStartMs >= 0L && lineSamples >= 4) {
-            val lineAvg = ((lineScoreAccum / lineSamples) * 100.0).roundToInt().coerceIn(0, 100)
-            val grade = when {
-                lineAvg >= 86 -> PhraseGrade.PERFECT
-                lineAvg >= 70 -> PhraseGrade.GREAT
-                lineAvg >= 52 -> PhraseGrade.GOOD
-                else -> PhraseGrade.OK
+        if (trackedLineStartMs >= 0L) {
+            if (lineSamples >= 4) {
+                val lineAvg = ((lineScoreAccum / lineSamples) * 100.0).roundToInt().coerceIn(0, 100)
+                val grade = when {
+                    lineAvg >= 86 -> PhraseGrade.PERFECT
+                    lineAvg >= 70 -> PhraseGrade.GREAT
+                    lineAvg >= 52 -> PhraseGrade.GOOD
+                    else -> PhraseGrade.OK
+                }
+                gradedLines++
+                if (lineAvg < 52) {
+                    combo = 0
+                    accurateStreakFrames = 0
+                    missStreakFrames = 0
+                }
+                _state.value = _state.value.copy(
+                    lastPhraseGrade = grade,
+                    lastPhraseScore = lineAvg
+                )
+            } else if (totalLyricActiveWindows > 0) {
+                // Missed phrase completely
+                combo = 0
+                accurateStreakFrames = 0
+                missStreakFrames = 0
             }
-            gradedLines++
-            _state.value = _state.value.copy(
-                lastPhraseGrade = grade,
-                lastPhraseScore = lineAvg
-            )
         }
         lineSamples = 0
         lineScoreAccum = 0.0
+    }
+
+    private fun medianOfThree(a: Float, b: Float, c: Float): Float {
+        return maxOf(minOf(a, b), minOf(maxOf(a, b), c))
     }
 
     private fun computeRms(buf: FloatArray): Float {
@@ -931,6 +1112,19 @@ class MicrophoneScorer(
         val seg = buffer.reinterpret((frames * bytesPerFrame).toLong())
         val cfg = _state.value
         val vol = if (cfg.monitorEnabled) cfg.monitorVolume else 0f
+        val rev = if (cfg.monitorEnabled) cfg.reverbLevel.coerceIn(0f, 0.8f) else 0f
+        val gateThresh = cfg.noiseGate.coerceAtLeast(0.001f)
+        val mRate = monitorRate.coerceAtLeast(8000)
+
+        // 85 Hz 1-pole high-pass plosive filter coefficient
+        val rc = 1.0 / (2.0 * PI * 85.0)
+        val dt = 1.0 / mRate.toDouble()
+        val hpAlpha = (rc / (rc + dt)).toFloat()
+
+        val lenL = (mRate * 0.023).toInt().coerceIn(64, monRevBufL.size - 1)
+        val lenR = (mRate * 0.037).toInt().coerceIn(64, monRevBufR.size - 1)
+        val gateLow = gateThresh * 0.35f
+        val gateSpan = (gateThresh - gateLow).coerceAtLeast(0.0005f)
 
         monitorLock.withLock {
             for (f in 0 until frames) {
@@ -944,12 +1138,56 @@ class MicrophoneScorer(
                     monLastSample *= 0.995f
                     monLastSample
                 }
-                val out = softLimit(sample * vol)
+
+                // 1. 85 Hz 1-pole HPF plosive suppression
+                val hp = hpAlpha * (monHpPrevOut + sample - monHpPrevIn)
+                monHpPrevIn = sample
+                monHpPrevOut = hp
+
+                // 2. Smooth soft noise gate suppressing idle hiss
+                val absHp = abs(hp)
+                val envCoeff = if (absHp > monEnv) 0.05f else 0.0015f
+                monEnv += envCoeff * (absHp - monEnv)
+                val targetGate = when {
+                    monEnv >= gateThresh -> 1f
+                    monEnv <= gateLow -> 0f
+                    else -> (monEnv - gateLow) / gateSpan
+                }
+                val gateCoeff = if (targetGate > monGateGain) 0.02f else 0.002f
+                monGateGain += gateCoeff * (targetGate - monGateGain)
+                val dry = hp * monGateGain
+
+                // 3. Lightweight 2-tap stereo micro-reverb (zero allocation)
+                val outL: Float
+                val outR: Float
+                if (rev > 0.001f) {
+                    val tapL = monRevBufL[monRevIdxL]
+                    val tapR = monRevBufR[monRevIdxR]
+                    monRevLpL += 0.35f * (tapL - monRevLpL)
+                    monRevLpR += 0.35f * (tapR - monRevLpR)
+                    monRevBufL[monRevIdxL] = dry * 0.55f + monRevLpR * 0.32f
+                    monRevBufR[monRevIdxR] = dry * 0.55f + monRevLpL * 0.32f
+                    monRevIdxL = (monRevIdxL + 1) % lenL
+                    monRevIdxR = (monRevIdxR + 1) % lenR
+                    outL = softLimit((dry + monRevLpL * rev) * vol)
+                    outR = softLimit((dry + monRevLpR * rev) * vol)
+                } else {
+                    val monoOut = softLimit(dry * vol)
+                    outL = monoOut
+                    outR = monoOut
+                }
+
                 val baseByte = f.toLong() * bytesPerFrame.toLong()
-                var c = 0
-                while (c < ch) {
-                    seg.set(ValueLayout.JAVA_FLOAT, baseByte + (c.toLong() * 4L), out)
-                    c++
+                if (ch == 1) {
+                    seg.set(ValueLayout.JAVA_FLOAT, baseByte, 0.5f * (outL + outR))
+                } else {
+                    seg.set(ValueLayout.JAVA_FLOAT, baseByte, outL)
+                    seg.set(ValueLayout.JAVA_FLOAT, baseByte + 4L, outR)
+                    var c = 2
+                    while (c < ch) {
+                        seg.set(ValueLayout.JAVA_FLOAT, baseByte + (c.toLong() * 4L), 0f)
+                        c++
+                    }
                 }
             }
         }
@@ -1003,7 +1241,16 @@ class MicrophoneScorer(
     }
 
     override fun close() {
+        synchronized(lock) {
+            closed = true
+        }
         stop()
         runCatching { callbackArena.close() }
+    }
+
+    private companion object {
+        const val COMBO_CADENCE_FRAMES = 11 // ~255 ms at 22,050 Hz / 512 hop
+        const val MISS_RESET_FRAMES = 10
+        const val SILENT_MISS_RESET_FRAMES = 16
     }
 }

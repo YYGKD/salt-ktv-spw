@@ -81,6 +81,19 @@ data class KaraokeLyrics(
         return false
     }
 
+    /**
+     * Returns the [startMs] of the next upcoming singing line when we are currently in a
+     * long instrumental intro/interlude (more than 6s before the next line) and are NOT
+     * inside an active line's singing window. Used to offer "skip intro/interlude".
+     */
+    fun nextSingingLineStartMs(positionMs: Long): Long? {
+        if (lines.isEmpty()) return null
+        val next = lines.firstOrNull { it.startMs > positionMs } ?: return null
+        val current = lines.lastOrNull { it.startMs <= positionMs }
+        if (current != null && positionMs <= current.endMs + 400L) return null
+        return if (next.startMs - positionMs > 6000L) next.startMs else null
+    }
+
     companion object {
         val EMPTY = KaraokeLyrics(emptyList(), "none", false)
 
@@ -88,8 +101,30 @@ data class KaraokeLyrics(
             if (rawLines.isEmpty()) return EMPTY
             val sorted = rawLines.sortedBy { it.startTime }
             val result = ArrayList<KaraokeLine>(sorted.size)
+            var lastNonBlankIndex = -1
             for (i in sorted.indices) {
                 val cur = sorted[i]
+                // Blank timestamped host entries mark the end of the previous line's singing
+                // window (e.g. before a long interlude) but must not become lyric entries.
+                if (cur.pureMainText.isBlank()) {
+                    if (lastNonBlankIndex >= 0) {
+                        val prev = result[lastNonBlankIndex]
+                        val blankStart = cur.startTime
+                        if (blankStart > prev.startMs && blankStart < prev.endMs) {
+                            result[lastNonBlankIndex] = prev.copy(
+                                endMs = blankStart,
+                                words = prev.words.map { w ->
+                                    if (w.endMs > blankStart) {
+                                        w.copy(endMs = maxOf(w.startMs + 1L, blankStart))
+                                    } else {
+                                        w
+                                    }
+                                }
+                            )
+                        }
+                    }
+                    continue
+                }
                 val nextStart = sorted.getOrNull(i + 1)?.startTime
                 val inferredEnd = when {
                     cur.endTime > cur.startTime -> cur.endTime
@@ -116,6 +151,7 @@ data class KaraokeLyrics(
                     subText = cur.pureSubText?.takeIf { it.isNotBlank() },
                     isWordTimed = wordTimed
                 )
+                lastNonBlankIndex = result.size - 1
             }
             return KaraokeLyrics(
                 lines = result,

@@ -15,6 +15,8 @@ import com.saltktv.spw.ktv.audio.RecordedTake
 import com.saltktv.spw.ktv.audio.SeparationStatus
 import com.saltktv.spw.ktv.library.KtvQueueManager
 import com.saltktv.spw.ktv.library.LibraryIndex
+import com.saltktv.spw.ktv.library.SongPref
+import com.saltktv.spw.ktv.library.SongPrefsStore
 import com.saltktv.spw.ktv.library.SongScoreSummary
 import com.saltktv.spw.ktv.lyrics.KaraokeLine
 import com.saltktv.spw.ktv.lyrics.KaraokeLyrics
@@ -91,7 +93,9 @@ data class KtvUiState(
     val previewPositionMs: Long = 0L,
     val previewDurationMs: Long = 0L,
     val recordingSaveMessage: String? = null,
-    val recordingSyncOffsetMs: Long = 0L
+    val recordingSyncOffsetMs: Long = 0L,
+    val autoAdvanceRemainingSec: Int? = null,
+    val canSkipIntro: Boolean = false
 )
 
 class KtvEngine : AutoCloseable {
@@ -99,9 +103,23 @@ class KtvEngine : AutoCloseable {
     val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     val libraryIndex = LibraryIndex(scope)
     val queueManager = KtvQueueManager()
+    val songPrefsStore = SongPrefsStore()
     val recorder = KtvRecorder()
     val stagePlayer = BassStagePlayer(recorder = recorder)
     val timeline = PlaybackTimeline()
+
+    @Volatile
+    var onAiPreseparationUserChanged: ((Boolean) -> Unit)? = null
+
+    private val queueStateFile: Path = SongPrefsStore.defaultDataDir().resolve("queue_state.json")
+
+    @Volatile
+    private var persistenceEnabled: Boolean = false
+
+    @Volatile
+    private var queueRestoredFromDisk: Boolean = false
+
+    private val queueActionLock = Any()
 
     private val _uiState = MutableStateFlow(
         KtvUiState(
@@ -122,7 +140,8 @@ class KtvEngine : AutoCloseable {
         activeLineSupplier = { currentActiveLine() },
         isPlayingSupplier = { _uiState.value.isPlaying },
         pitchShiftSupplier = { _uiState.value.pitchSemitones },
-        micSampleSink = { samples, count -> recorder.pushMicSamples(samples, count) }
+        micSampleSink = { samples, count -> recorder.pushMicSamples(samples, count) },
+        audioPositionSupplier = { rawPlaybackTimeMs() }
     )
     val scoringState: StateFlow<LiveScoringState> = scorer.state
 
@@ -149,6 +168,9 @@ class KtvEngine : AutoCloseable {
 
     @Volatile
     private var melodyJob: Job? = null
+
+    @Volatile
+    private var stemMelodyJob: Job? = null
 
     @Volatile
     private var lyricsJob: Job? = null
@@ -183,7 +205,8 @@ class KtvEngine : AutoCloseable {
         }
         stagePlayer.onStemsUpdated = { trackPath, origPcm, instPcm, blockReady ->
             val genSnap = trackGeneration.get()
-            scope.launch(Dispatchers.Default) {
+            stemMelodyJob?.cancel()
+            stemMelodyJob = scope.launch(Dispatchers.Default) {
                 if (closed || trackGeneration.get() != genSnap) return@launch
                 if (_uiState.value.activeTrack?.path != trackPath.toString()) return@launch
                 val updated = ReferenceMelodyExtractor.extractFromStems(
@@ -193,7 +216,8 @@ class KtvEngine : AutoCloseable {
                     lyrics = _uiState.value.lyrics
                 )
                 if (!closed && trackGeneration.get() == genSnap && _uiState.value.activeTrack?.path == trackPath.toString()) {
-                    scorer.setReferenceTrack(updated)
+                    melodyJob?.cancel()
+                    scorer.setReferenceTrack(updated, isIsolatedStem = true)
                 }
             }
         }
@@ -201,12 +225,67 @@ class KtvEngine : AutoCloseable {
         scope.launch(Dispatchers.Default) {
             queueManager.queue.collect { list ->
                 stagePlayer.updatePreseparationQueue(list.map { it.item.path to it.item.title })
+                if (persistenceEnabled && queueRestoredFromDisk) {
+                    launch(Dispatchers.IO) { runCatching { queueManager.saveTo(queueStateFile) } }
+                }
+            }
+        }
+        scope.launch(Dispatchers.Default) {
+            queueManager.history.collect {
+                if (persistenceEnabled && queueRestoredFromDisk) {
+                    launch(Dispatchers.IO) { runCatching { queueManager.saveTo(queueStateFile) } }
+                }
+            }
+        }
+        scope.launch(Dispatchers.Default) {
+            var lastSavedMic: String? = null
+            var lastSavedGain = -1f
+            var lastSavedMonVol = -1f
+            var lastSavedReverb = -1f
+            scorer.state.collect { st ->
+                if (!persistenceEnabled) return@collect
+                if (st.selectedDeviceName != lastSavedMic ||
+                    abs(st.micGain - lastSavedGain) > 0.01f ||
+                    abs(st.monitorVolume - lastSavedMonVol) > 0.01f ||
+                    abs(st.reverbLevel - lastSavedReverb) > 0.01f
+                ) {
+                    lastSavedMic = st.selectedDeviceName
+                    lastSavedGain = st.micGain
+                    lastSavedMonVol = st.monitorVolume
+                    lastSavedReverb = st.reverbLevel
+                    launch(Dispatchers.IO) {
+                        songPrefsStore.updateRuntimeAudioPrefs { cur ->
+                            cur.copy(
+                                micDeviceName = st.selectedDeviceName,
+                                micGain = st.micGain,
+                                monitorVolume = st.monitorVolume,
+                                reverbLevel = st.reverbLevel
+                            )
+                        }
+                    }
+                }
             }
         }
     }
 
     fun initializeFromHost() {
+        persistenceEnabled = true
+        restoreRuntimeAudioPrefs()
         libraryIndex.refresh()
+        scope.launch(Dispatchers.IO) {
+            libraryIndex.state.collect { lib ->
+                if (!queueRestoredFromDisk && !lib.loading && (lib.tracks.isNotEmpty() || !lib.permissionGranted)) {
+                    queueRestoredFromDisk = true
+                    if (lib.tracks.isNotEmpty() && queueManager.queue.value.isEmpty() && queueManager.history.value.isEmpty()) {
+                        runCatching {
+                            queueManager.loadFrom(queueStateFile) { id, path ->
+                                libraryIndex.findById(id) ?: libraryIndex.findByPath(path)
+                            }
+                        }
+                    }
+                }
+            }
+        }
         stagePlayer.ensureAiReadyAsync()
         syncVolumeFromSpw(force = false)
         refreshOutputDevicesState()
@@ -218,12 +297,32 @@ class KtvEngine : AutoCloseable {
         startHostSnapshotPoller()
     }
 
+    private fun restoreRuntimeAudioPrefs() {
+        val prefs = runCatching { songPrefsStore.getRuntimeAudioPrefs() }.getOrNull() ?: return
+        scorer.setMicGain(prefs.micGain)
+        scorer.setMonitorVolume(prefs.monitorVolume)
+        scorer.setReverbLevel(prefs.reverbLevel)
+        if (!prefs.micDeviceName.isNullOrBlank()) {
+            scorer.setDeviceName(prefs.micDeviceName)
+        }
+        setRecordingSyncOffsetMs(prefs.recordingSyncOffsetMs, persist = false)
+        if (prefs.outputDeviceIndex > 1) {
+            val valid = stagePlayer.listOutputDevices().any { it.index == prefs.outputDeviceIndex }
+            if (valid) {
+                stagePlayer.switchOutputDevice(prefs.outputDeviceIndex)
+            }
+        }
+    }
+
     fun updateSidebarStatus(status: String) {
         _uiState.update { it.copy(sidebarStatus = status) }
     }
 
-    fun setAiPreseparationEnabled(enabled: Boolean) {
+    fun setAiPreseparationEnabled(enabled: Boolean, fromUser: Boolean = true) {
         stagePlayer.setAiPreseparationEnabled(enabled)
+        if (fromUser) {
+            onAiPreseparationUserChanged?.invoke(enabled)
+        }
         _uiState.update {
             it.copy(
                 aiPreseparationEnabled = enabled,
@@ -270,6 +369,7 @@ class KtvEngine : AutoCloseable {
     }
 
     fun onLeaveKtvMode() {
+        cancelAutoAdvance()
         stopRecordingPreview()
         scorer.setMonitorEnabled(false)
         scorer.stop()
@@ -296,6 +396,11 @@ class KtvEngine : AutoCloseable {
         stagePlayer.switchOutputDevice(deviceIndex)
         scorer.rebindMonitorOutputDevice()
         refreshOutputDevicesState()
+        if (persistenceEnabled) {
+            scope.launch(Dispatchers.IO) {
+                songPrefsStore.updateRuntimeAudioPrefs { it.copy(outputDeviceIndex = deviceIndex) }
+            }
+        }
         val activeName = _uiState.value.activeOutputDeviceName
         _uiState.update { it.copy(statusHint = "音频输出已切换至：$activeName") }
     }
@@ -338,9 +443,28 @@ class KtvEngine : AutoCloseable {
         }.getOrNull()
     }
 
+    fun rawPlaybackTimeMs(): Long {
+        return timeline.currentTimeMs().coerceAtLeast(0L)
+    }
+
     fun effectiveLyricsTimeMs(): Long {
         val raw = timeline.currentTimeMs()
         return (raw + _uiState.value.lyricsOffsetMs).coerceAtLeast(0L)
+    }
+
+    fun skipIntroOrInterlude(): Boolean {
+        val state = _uiState.value
+        val nextStart = state.lyrics.nextSingingLineStartMs(effectiveLyricsTimeMs()) ?: return false
+        val targetAudioMs = (nextStart - 2500L - state.lyricsOffsetMs).coerceAtLeast(0L)
+        seekTo(targetAudioMs)
+        _uiState.update { it.copy(canSkipIntro = false, statusHint = "已跳过前奏 / 间奏") }
+        return true
+    }
+
+    fun cancelAutoAdvance() {
+        autoAdvanceJob?.cancel()
+        autoAdvanceJob = null
+        _uiState.update { it.copy(autoAdvanceRemainingSec = null) }
     }
 
     fun currentActiveLine(): KaraokeLine? {
@@ -352,18 +476,25 @@ class KtvEngine : AutoCloseable {
     // --- Recording Preview & Save ---
 
     fun toggleRecordingPreview() {
-        autoAdvanceJob?.cancel()
-        autoAdvanceJob = null
+        cancelAutoAdvance()
         val take = _uiState.value.lastRecording ?: return
         if (!Files.isRegularFile(take.file)) {
             _uiState.update { it.copy(recordingSaveMessage = "未找到录音文件") }
             return
         }
         if (stagePlayer.isPreviewPlaying()) {
-            stopRecordingPreview()
+            val pausedAt = stagePlayer.getPreviewPositionMs()
+            stagePlayer.stopPreview()
+            _uiState.update {
+                it.copy(
+                    isPreviewPlaying = false,
+                    previewPositionMs = pausedAt.coerceIn(0L, (it.previewDurationMs.takeIf { d -> d > 0L } ?: take.durationMs).coerceAtLeast(1L))
+                )
+            }
         } else {
+            val knownDur = _uiState.value.previewDurationMs.takeIf { it > 0L } ?: take.durationMs
             val startAt = _uiState.value.previewPositionMs.takeIf {
-                it in 1L until (take.durationMs - 200L).coerceAtLeast(1L)
+                it in 1L until (knownDur - 250L).coerceAtLeast(1L)
             } ?: 0L
             val dur = stagePlayer.startPreview(take.file, startPositionMs = startAt)
             _uiState.update {
@@ -378,8 +509,7 @@ class KtvEngine : AutoCloseable {
     }
 
     fun seekRecordingPreview(positionMs: Long) {
-        autoAdvanceJob?.cancel()
-        autoAdvanceJob = null
+        cancelAutoAdvance()
         val take = _uiState.value.lastRecording ?: return
         if (!Files.isRegularFile(take.file)) return
         val total = _uiState.value.previewDurationMs.takeIf { it > 0L } ?: take.durationMs.coerceAtLeast(1L)
@@ -400,10 +530,15 @@ class KtvEngine : AutoCloseable {
         }
     }
 
-    fun setRecordingSyncOffsetMs(offsetMs: Long) {
+    fun setRecordingSyncOffsetMs(offsetMs: Long, persist: Boolean = true) {
         val clamped = offsetMs.coerceIn(-300L, 300L)
         recorder.recordingSyncOffsetMs = clamped
         _uiState.update { it.copy(recordingSyncOffsetMs = clamped) }
+        if (persist && persistenceEnabled) {
+            scope.launch(Dispatchers.IO) {
+                songPrefsStore.updateRuntimeAudioPrefs { it.copy(recordingSyncOffsetMs = clamped) }
+            }
+        }
     }
 
     fun stopRecordingPreview() {
@@ -529,9 +664,13 @@ class KtvEngine : AutoCloseable {
     fun onHostBeforeLoadLyrics(mediaItem: MediaItem) {
         val prevPath = hostMediaItem?.path
         hostMediaItem = mediaItem
-        if (prevPath != mediaItem.path && _uiState.value.mode == KtvEngineMode.FOLLOW_SPW) {
-            scope.launch(Dispatchers.IO) {
-                applyFollowTrack(enrichMediaItem(mediaItem), hostSpwLyrics)
+        if (prevPath != mediaItem.path) {
+            hostSpwLyrics = KaraokeLyrics.EMPTY
+            hostPositionMs = 0L
+            if (_uiState.value.mode == KtvEngineMode.FOLLOW_SPW) {
+                scope.launch(Dispatchers.IO) {
+                    applyFollowTrack(enrichMediaItem(mediaItem), KaraokeLyrics.EMPTY)
+                }
             }
         }
     }
@@ -550,35 +689,48 @@ class KtvEngine : AutoCloseable {
     // --- KTV Stage & Queue Operations ---
 
     fun orderSong(item: MediaItem, requestedBy: String = "本机点歌"): Boolean {
-        val curState = _uiState.value
-        val shouldStartImmediately = curState.mode == KtvEngineMode.FOLLOW_SPW ||
-            (queueManager.current.value == null && !curState.isPlaying && trackLoadJob?.isActive != true)
-        return if (shouldStartImmediately && stagePlayer.isAvailable) {
-            playSongInStageEngine(item, requestedBy, startPosMs = 0L)
-            emitOrderFeedback(item.id.ifBlank { item.path }, "▶ 正在唱《${item.title}》")
-            true
-        } else {
-            queueManager.enqueue(item, requestedBy)
-            val pos = queueManager.queue.value.size
-            emitOrderFeedback(item.id.ifBlank { item.path }, "✓ 已点《${item.title}》(排第 $pos 位)")
-            false
+        synchronized(queueActionLock) {
+            val curState = _uiState.value
+            val shouldStartImmediately = curState.mode == KtvEngineMode.FOLLOW_SPW ||
+                (queueManager.current.value == null && !curState.isPlaying && trackLoadJob?.isActive != true)
+            return if (shouldStartImmediately && stagePlayer.isAvailable) {
+                playSongInStageEngine(item, requestedBy, startPosMs = 0L)
+                emitOrderFeedback(item.id.ifBlank { item.path }, "▶ 正在唱《${item.title}》")
+                true
+            } else {
+                queueManager.enqueue(item, requestedBy)
+                val pos = queueManager.queue.value.size
+                emitOrderFeedback(item.id.ifBlank { item.path }, "✓ 已点《${item.title}》(排第 $pos 位)")
+                false
+            }
         }
     }
 
     fun playSongNow(item: MediaItem, requestedBy: String = "立即演唱") {
-        if (!stagePlayer.isAvailable) {
-            _uiState.update {
-                it.copy(statusHint = "BASS 引擎不可用：${stagePlayer.initError?.message ?: "请检查 SPW 安装目录"}")
+        synchronized(queueActionLock) {
+            if (!stagePlayer.isAvailable) {
+                _uiState.update {
+                    it.copy(statusHint = "BASS 引擎不可用：${stagePlayer.initError?.message ?: "请检查 SPW 安装目录"}")
+                }
+                return
             }
-            return
+            playSongInStageEngine(item, requestedBy, startPosMs = 0L)
+            emitOrderFeedback(item.id.ifBlank { item.path }, "▶ 正在唱《${item.title}》")
         }
-        playSongInStageEngine(item, requestedBy, startPosMs = 0L)
-        emitOrderFeedback(item.id.ifBlank { item.path }, "▶ 正在唱《${item.title}》")
+    }
+
+    fun playQueuedSongNow(queueId: Long) {
+        synchronized(queueActionLock) {
+            val queued = queueManager.popByQueueId(queueId) ?: return
+            playSongNow(queued.item, queued.requestedBy)
+        }
     }
 
     fun insertNext(item: MediaItem, requestedBy: String = "本机插播") {
-        queueManager.insertNext(item, requestedBy)
-        emitOrderFeedback(item.id.ifBlank { item.path }, "⚡ 已插播为下一首：《${item.title}》")
+        synchronized(queueActionLock) {
+            queueManager.insertNext(item, requestedBy)
+            emitOrderFeedback(item.id.ifBlank { item.path }, "⚡ 已插播为下一首：《${item.title}》")
+        }
     }
 
     private fun emitOrderFeedback(trackKey: String, message: String) {
@@ -593,53 +745,70 @@ class KtvEngine : AutoCloseable {
     }
 
     fun nextSong() {
-        autoAdvanceJob?.cancel()
-        autoAdvanceJob = null
-        stopRecordingPreview()
-        val queued = queueManager.popNext()
-        if (queued != null) {
-            playSongInStageEngine(queued.item, queued.requestedBy, startPosMs = 0L)
-            emitOrderFeedback(queued.item.id.ifBlank { queued.item.path }, "⏭ 已切歌：《${queued.item.title}》")
-        } else if (_uiState.value.mode == KtvEngineMode.FOLLOW_SPW) {
-            runCatching { WorkshopApi.playback.next() }
-        } else {
-            trackGeneration.incrementAndGet()
-            trackLoadJob?.cancel()
-            lyricsJob?.cancel()
-            melodyJob?.cancel()
-            recorder.cancelTake()
-            stagePlayer.stopAndReleaseStream()
-            queueManager.clearCurrent()
-            timeline.onEnded()
-            _uiState.update {
-                it.copy(
-                    isPlaying = false,
-                    finishedScoreSummary = null,
-                    statusHint = "已点歌单已播完，可在点歌台继续点歌"
-                )
+        synchronized(queueActionLock) {
+            cancelAutoAdvance()
+            stopRecordingPreview()
+            while (true) {
+                val queued = queueManager.popNext() ?: break
+                val localPath = runCatching { Path.of(queued.item.path) }.getOrNull()
+                if (localPath != null && Files.isRegularFile(localPath)) {
+                    playSongInStageEngine(queued.item, queued.requestedBy, startPosMs = 0L)
+                    emitOrderFeedback(queued.item.id.ifBlank { queued.item.path }, "⏭ 已切歌：《${queued.item.title}》")
+                    return
+                }
+                _uiState.update { it.copy(statusHint = "已跳过缺失文件：《${queued.item.title}》") }
+            }
+            if (_uiState.value.mode == KtvEngineMode.FOLLOW_SPW) {
+                runCatching { WorkshopApi.playback.next() }
+            } else {
+                trackGeneration.incrementAndGet()
+                trackLoadJob?.cancel()
+                lyricsJob?.cancel()
+                melodyJob?.cancel()
+                stemMelodyJob?.cancel()
+                recorder.cancelTake()
+                stagePlayer.stopAndReleaseStream()
+                queueManager.clearCurrent()
+                timeline.onEnded()
+                _uiState.update {
+                    it.copy(
+                        isPlaying = false,
+                        finishedScoreSummary = null,
+                        autoAdvanceRemainingSec = null,
+                        canSkipIntro = false,
+                        statusHint = "已点歌单已播完，可在点歌台继续点歌"
+                    )
+                }
             }
         }
     }
 
     fun replayCurrent() {
-        autoAdvanceJob?.cancel()
-        autoAdvanceJob = null
+        cancelAutoAdvance()
         stopRecordingPreview()
         val state = _uiState.value
         if (state.mode == KtvEngineMode.STAGE_ENGINE) {
             val active = state.activeTrack ?: return
+            if (!stagePlayer.hasActiveStream() || stagePlayer.isEnded()) {
+                playSongInStageEngine(active, queueManager.current.value?.requestedBy ?: "重唱", 0L)
+                return
+            }
             scorer.resetSongScoring()
             recorder.beginTake(active.title, active.artist)
-            _uiState.update { it.copy(finishedScoreSummary = null, lastRecording = null, recordingSaveMessage = null) }
+            _uiState.update {
+                it.copy(
+                    finishedScoreSummary = null,
+                    autoAdvanceRemainingSec = null,
+                    lastRecording = null,
+                    recordingSaveMessage = null
+                )
+            }
             stagePlayer.seekTo(0L)
             stagePlayer.play()
             timeline.onTrackChanged(state.durationMs, 0L)
             timeline.onIsPlayingChanged(true)
             _uiState.update { cur ->
                 if (cur.activeTrack?.path == active.path) cur.copy(isPlaying = true) else cur
-            }
-            if (stagePlayer.isEnded()) {
-                playSongInStageEngine(active, queueManager.current.value?.requestedBy ?: "重唱", 0L)
             }
         } else {
             scorer.resetSongScoring()
@@ -654,6 +823,7 @@ class KtvEngine : AutoCloseable {
             if (trackLoadJob?.isActive == true) return
             if (stagePlayer.isPlaying()) {
                 stagePlayer.pause()
+                recorder.setPlaybackPaused(true)
                 timeline.onIsPlayingChanged(false)
                 _uiState.update { it.copy(isPlaying = false) }
             } else if (!stagePlayer.hasActiveStream() || stagePlayer.isEnded()) {
@@ -662,7 +832,8 @@ class KtvEngine : AutoCloseable {
                     playSongInStageEngine(
                         item = active,
                         requestedBy = queueManager.current.value?.requestedBy ?: "继续演唱",
-                        startPosMs = 0L
+                        startPosMs = 0L,
+                        autoPlay = true
                     )
                 } else if (queueManager.queue.value.isNotEmpty()) {
                     nextSong()
@@ -671,6 +842,7 @@ class KtvEngine : AutoCloseable {
                 }
             } else {
                 runCatching { WorkshopApi.playback.pause() }
+                recorder.setPlaybackPaused(false)
                 stagePlayer.play()
                 timeline.onIsPlayingChanged(true)
                 _uiState.update { it.copy(isPlaying = true) }
@@ -679,7 +851,7 @@ class KtvEngine : AutoCloseable {
             val active = state.activeTrack ?: hostMediaItem
             val localPath = active?.path?.let { p -> runCatching { Path.of(p) }.getOrNull() }
             if (active != null && localPath != null && Files.isRegularFile(localPath) && stagePlayer.isAvailable) {
-                ensureStageHandoffIfNeeded()
+                ensureStageHandoffIfNeeded(autoPlay = true)
             } else if (queueManager.queue.value.isNotEmpty() && stagePlayer.isAvailable) {
                 nextSong()
             } else {
@@ -701,8 +873,12 @@ class KtvEngine : AutoCloseable {
     }
 
     fun toggleVocalMode(): AccompanimentMode {
-        ensureStageHandoffIfNeeded()
+        val state = _uiState.value
         val next = stagePlayer.toggleVocalAccompaniment()
+        if (state.mode == KtvEngineMode.FOLLOW_SPW) {
+            ensureStageHandoffIfNeeded(autoPlay = state.isPlaying, preserveVocalMix = true)
+        }
+        persistCurrentSongVocalPref(if (next == AccompanimentMode.ORIGINAL) "ORIGINAL" else "ACCOMPANIMENT")
         syncMixStateFromPlayer(
             hint = when (next) {
                 AccompanimentMode.ORIGINAL -> "已切换：原唱"
@@ -714,10 +890,12 @@ class KtvEngine : AutoCloseable {
     }
 
     fun setAccompanimentMode(mode: AccompanimentMode) {
-        if (mode != AccompanimentMode.ORIGINAL) {
-            ensureStageHandoffIfNeeded()
-        }
+        val state = _uiState.value
         stagePlayer.setAccompanimentMode(mode)
+        if (mode != AccompanimentMode.ORIGINAL && state.mode == KtvEngineMode.FOLLOW_SPW) {
+            ensureStageHandoffIfNeeded(autoPlay = state.isPlaying, preserveVocalMix = true)
+        }
+        persistCurrentSongVocalPref(if (mode == AccompanimentMode.ORIGINAL) "ORIGINAL" else "ACCOMPANIMENT")
         syncMixStateFromPlayer()
     }
 
@@ -728,26 +906,35 @@ class KtvEngine : AutoCloseable {
     }
 
     fun setAccompanimentVolume(volume: Float) {
-        if (_uiState.value.mode == KtvEngineMode.FOLLOW_SPW) {
-            ensureStageHandoffIfNeeded()
-        }
+        val state = _uiState.value
         stagePlayer.setAccompanimentVolume(volume)
+        if (state.mode == KtvEngineMode.FOLLOW_SPW) {
+            ensureStageHandoffIfNeeded(autoPlay = state.isPlaying, preserveVocalMix = true)
+        }
         syncMixStateFromPlayer()
     }
 
     fun setVocalVolume(volume: Float) {
-        if (_uiState.value.mode == KtvEngineMode.FOLLOW_SPW) {
-            ensureStageHandoffIfNeeded()
-        }
+        val state = _uiState.value
         stagePlayer.setVocalVolume(volume)
+        if (state.mode == KtvEngineMode.FOLLOW_SPW) {
+            ensureStageHandoffIfNeeded(autoPlay = state.isPlaying, preserveVocalMix = true)
+        }
         syncMixStateFromPlayer()
     }
 
     fun applyVocalPreset(accompanimentVol: Float, vocalVol: Float, label: String? = null) {
-        if (_uiState.value.mode == KtvEngineMode.FOLLOW_SPW) {
-            ensureStageHandoffIfNeeded()
-        }
+        val state = _uiState.value
         stagePlayer.setMixVolumes(stagePlayer.masterVolume, accompanimentVol, vocalVol)
+        if (state.mode == KtvEngineMode.FOLLOW_SPW) {
+            ensureStageHandoffIfNeeded(autoPlay = state.isPlaying, preserveVocalMix = true)
+        }
+        val prefKey = when {
+            vocalVol <= 0.05f -> "ACCOMPANIMENT"
+            vocalVol <= 0.55f -> "GUIDE"
+            else -> "ORIGINAL"
+        }
+        persistCurrentSongVocalPref(prefKey)
         syncMixStateFromPlayer(label)
     }
 
@@ -757,10 +944,12 @@ class KtvEngine : AutoCloseable {
 
     fun setPitchSemitones(semitones: Float) {
         val clamped = semitones.coerceIn(-6f, 6f)
-        if (clamped != 0f) {
-            ensureStageHandoffIfNeeded()
-        }
         stagePlayer.setPitchSemitones(clamped)
+        persistCurrentSongPref { it.copy(pitchSemitones = stagePlayer.pitchSemitones) }
+        val state = _uiState.value
+        if (clamped != 0f && state.mode == KtvEngineMode.FOLLOW_SPW) {
+            ensureStageHandoffIfNeeded(autoPlay = state.isPlaying, pitchOverride = clamped)
+        }
         _uiState.update {
             it.copy(
                 pitchSemitones = stagePlayer.pitchSemitones,
@@ -775,14 +964,33 @@ class KtvEngine : AutoCloseable {
     }
 
     fun setLyricsOffsetMs(offsetMs: Long) {
-        _uiState.update { it.copy(lyricsOffsetMs = offsetMs.coerceIn(-10_000L, 10_000L)) }
+        val clamped = offsetMs.coerceIn(-10_000L, 10_000L)
+        persistCurrentSongPref { it.copy(lyricsOffsetMs = clamped) }
+        _uiState.update { it.copy(lyricsOffsetMs = clamped) }
+    }
+
+    private fun persistCurrentSongVocalPref(vocalMode: String) {
+        persistCurrentSongPref { it.copy(vocalMode = vocalMode) }
+    }
+
+    private fun persistCurrentSongPref(transform: (SongPref) -> SongPref) {
+        if (!persistenceEnabled) return
+        val key = _uiState.value.activeTrack?.path?.takeIf { it.isNotBlank() } ?: return
+        scope.launch(Dispatchers.IO) {
+            runCatching { songPrefsStore.updateSongPref(key, transform) }
+        }
     }
 
     fun dismissScoreSummary() {
-        autoAdvanceJob?.cancel()
-        autoAdvanceJob = null
+        cancelAutoAdvance()
         stopRecordingPreview()
-        _uiState.update { it.copy(finishedScoreSummary = null, recordingSaveMessage = null) }
+        _uiState.update {
+            it.copy(
+                finishedScoreSummary = null,
+                autoAdvanceRemainingSec = null,
+                recordingSaveMessage = null
+            )
+        }
         if (queueManager.queue.value.isEmpty() && !stagePlayer.isPlaying()) {
             queueManager.clearCurrent()
         }
@@ -798,6 +1006,8 @@ class KtvEngine : AutoCloseable {
         melodyJob?.cancel()
         recorder.cancelTake()
         stagePlayer.stopAndReleaseStream()
+        stagePlayer.setAccompanimentMode(AccompanimentMode.ORIGINAL)
+        stagePlayer.setPitchSemitones(0f)
         queueManager.clearCurrent()
         _uiState.update {
             it.copy(
@@ -829,7 +1039,11 @@ class KtvEngine : AutoCloseable {
         }
     }
 
-    private fun ensureStageHandoffIfNeeded() {
+    private fun ensureStageHandoffIfNeeded(
+        autoPlay: Boolean,
+        pitchOverride: Float? = null,
+        preserveVocalMix: Boolean = false
+    ) {
         val state = _uiState.value
         if (state.mode == KtvEngineMode.STAGE_ENGINE) return
         if (!stagePlayer.isAvailable) {
@@ -843,14 +1057,25 @@ class KtvEngine : AutoCloseable {
             return
         }
         val resumePos = timeline.currentTimeMs()
-        playSongInStageEngine(active, "接管当前播放", startPosMs = resumePos, keepExistingLyrics = state.lyrics)
+        playSongInStageEngine(
+            item = active,
+            requestedBy = "接管当前播放",
+            startPosMs = resumePos,
+            keepExistingLyrics = state.lyrics,
+            autoPlay = autoPlay,
+            pitchOverride = pitchOverride,
+            preserveVocalMix = preserveVocalMix
+        )
     }
 
     private fun playSongInStageEngine(
         item: MediaItem,
         requestedBy: String,
         startPosMs: Long,
-        keepExistingLyrics: KaraokeLyrics? = null
+        keepExistingLyrics: KaraokeLyrics? = null,
+        autoPlay: Boolean = true,
+        pitchOverride: Float? = null,
+        preserveVocalMix: Boolean = false
     ) {
         val localPath = runCatching { Path.of(item.path) }.getOrNull()
         if (localPath == null || !Files.isRegularFile(localPath)) {
@@ -859,12 +1084,12 @@ class KtvEngine : AutoCloseable {
         }
 
         val gen = trackGeneration.incrementAndGet()
-        autoAdvanceJob?.cancel()
-        autoAdvanceJob = null
+        cancelAutoAdvance()
         stopRecordingPreview()
         trackLoadJob?.cancel()
         lyricsJob?.cancel()
         melodyJob?.cancel()
+        stemMelodyJob?.cancel()
         recorder.cancelTake()
 
         runCatching { WorkshopApi.playback.pause() }
@@ -873,11 +1098,28 @@ class KtvEngine : AutoCloseable {
         scorer.resetSongScoring()
         stagePlayer.stopAndReleaseStream()
 
+        // Restore per-song saved pitch/lyrics offset/vocal preference, or cleanly reset to 0 for new tracks
+        val savedPref = if (persistenceEnabled) {
+            runCatching { songPrefsStore.getSongPref(item.path) }.getOrNull()
+        } else null
+        val restoredPitch = (pitchOverride ?: savedPref?.pitchSemitones ?: 0f).coerceIn(-6f, 6f)
+        val restoredLyricsOffset = savedPref?.lyricsOffsetMs?.coerceIn(-10_000L, 10_000L) ?: 0L
+        stagePlayer.setPitchSemitones(restoredPitch)
+
         val immediateLyrics = keepExistingLyrics?.takeIf {
             it.lines.isNotEmpty() && hostMediaItem?.path == item.path
         } ?: KaraokeLyrics.EMPTY
 
         val hasPaired = AccompanimentMatcher.findPairedInstrumental(item.path) != null
+        if (!preserveVocalMix) {
+            when (savedPref?.vocalMode) {
+                "ORIGINAL" -> stagePlayer.setAccompanimentMode(AccompanimentMode.ORIGINAL)
+                "GUIDE" -> stagePlayer.setMixVolumes(stagePlayer.masterVolume, 1.0f, 0.25f)
+                "ACCOMPANIMENT" -> stagePlayer.setAccompanimentMode(
+                    if (hasPaired) AccompanimentMode.PAIRED_INSTRUMENTAL else AccompanimentMode.AI_SEPARATED
+                )
+            }
+        }
         timeline.onTrackChanged(item.duration.coerceAtLeast(0L), startPosMs)
         timeline.onIsPlayingChanged(false)
 
@@ -889,6 +1131,8 @@ class KtvEngine : AutoCloseable {
                 lyrics = immediateLyrics,
                 isPlaying = false,
                 durationMs = item.duration.coerceAtLeast(0L),
+                lyricsOffsetMs = restoredLyricsOffset,
+                pitchSemitones = stagePlayer.pitchSemitones,
                 accompanimentMode = stagePlayer.accompanimentMode,
                 masterVolume = stagePlayer.masterVolume,
                 accompanimentVolume = stagePlayer.accompanimentVolume,
@@ -896,6 +1140,8 @@ class KtvEngine : AutoCloseable {
                 separationStatus = SeparationStatus(aiAvailable = stagePlayer.separationStatus.aiAvailable),
                 hasPairedInstrumental = hasPaired,
                 finishedScoreSummary = null,
+                autoAdvanceRemainingSec = null,
+                canSkipIntro = false,
                 lastRecording = null,
                 recordingSaveMessage = null,
                 statusHint = "正在加载《${item.title}》..."
@@ -913,10 +1159,13 @@ class KtvEngine : AutoCloseable {
                 if (!isActive || trackGeneration.get() != gen) return@withLock
 
                 recorder.beginTake(item.title, item.artist)
+                if (!autoPlay) {
+                    recorder.setPlaybackPaused(true)
+                }
                 val info = runCatching {
                     stagePlayer.openTrack(
                         originalPath = localPath,
-                        autoPlay = true,
+                        autoPlay = autoPlay,
                         startPositionMs = startPosMs,
                         isCancelled = { trackGeneration.get() != gen || closed }
                     )
@@ -942,14 +1191,14 @@ class KtvEngine : AutoCloseable {
                 refreshOutputDevicesState()
                 val resolvedDuration = if (info.durationMs > 0L) info.durationMs else item.duration
                 timeline.onTrackChanged(resolvedDuration, startPosMs)
-                timeline.onIsPlayingChanged(true)
+                timeline.onIsPlayingChanged(autoPlay)
 
                 _uiState.update { cur ->
                     if (trackGeneration.get() != gen) cur
                     else cur.copy(
                         mode = KtvEngineMode.STAGE_ENGINE,
                         activeTrack = item,
-                        isPlaying = true,
+                        isPlaying = autoPlay,
                         durationMs = resolvedDuration,
                         accompanimentMode = stagePlayer.accompanimentMode,
                         masterVolume = stagePlayer.masterVolume,
@@ -1005,7 +1254,8 @@ class KtvEngine : AutoCloseable {
                     timeline.onPositionUpdated(posMs, directHardwareClock = true)
 
                     val sep = stagePlayer.separationStatus
-                    if (playing != state.isPlaying || sep != state.separationStatus) {
+                    val skipAvail = playing && state.lyrics.nextSingingLineStartMs(effectiveLyricsTimeMs()) != null
+                    if (playing != state.isPlaying || sep != state.separationStatus || skipAvail != state.canSkipIntro) {
                         if (playing != state.isPlaying) {
                             timeline.onIsPlayingChanged(playing)
                         }
@@ -1013,7 +1263,7 @@ class KtvEngine : AutoCloseable {
                             if (trackGeneration.get() != genSnap || cur.activeTrack?.path != trackSnap.path) {
                                 cur
                             } else {
-                                cur.copy(isPlaying = playing, separationStatus = sep)
+                                cur.copy(isPlaying = playing, separationStatus = sep, canSkipIntro = skipAvail)
                             }
                         }
                     }
@@ -1064,7 +1314,20 @@ class KtvEngine : AutoCloseable {
             // never auto-skip out from under the user before they preview or save it.
             if (hasNext && take == null) {
                 autoAdvanceJob = scope.launch {
-                    delay(4500L)
+                    for (sec in 5 downTo 1) {
+                        if (trackGeneration.get() != expectedGen ||
+                            _uiState.value.finishedScoreSummary != displaySummary ||
+                            _uiState.value.isPreviewPlaying ||
+                            _uiState.value.mode != KtvEngineMode.STAGE_ENGINE ||
+                            queueManager.queue.value.isEmpty()
+                        ) {
+                            _uiState.update { it.copy(autoAdvanceRemainingSec = null) }
+                            return@launch
+                        }
+                        _uiState.update { it.copy(autoAdvanceRemainingSec = sec) }
+                        delay(1000L)
+                    }
+                    _uiState.update { it.copy(autoAdvanceRemainingSec = null) }
                     if (trackGeneration.get() == expectedGen &&
                         _uiState.value.finishedScoreSummary == displaySummary &&
                         !_uiState.value.isPreviewPlaying &&
@@ -1108,11 +1371,16 @@ class KtvEngine : AutoCloseable {
     }
 
     private fun syncHostCurrentSnapshot() {
+        val prevPath = _uiState.value.activeTrack?.path
         val current = resolveCurrentHostMediaItem()
         val spwLyrics = runCatching {
             KaraokeLyrics.fromSpwLyricsLines(WorkshopApi.playback.getLyricsLines())
         }.getOrDefault(KaraokeLyrics.EMPTY)
-        if (spwLyrics.lines.isNotEmpty()) {
+        val trackChanged = current?.path != prevPath
+        if (trackChanged) {
+            hostSpwLyrics = spwLyrics
+            hostPositionMs = 0L
+        } else if (spwLyrics.lines.isNotEmpty()) {
             hostSpwLyrics = spwLyrics
         }
         applyFollowTrack(current, hostSpwLyrics)
@@ -1141,6 +1409,10 @@ class KtvEngine : AutoCloseable {
         if (!sameTrack) {
             val gen = trackGeneration.incrementAndGet()
             scorer.resetSongScoring()
+            val savedPref = if (persistenceEnabled && item != null) {
+                runCatching { songPrefsStore.getSongPref(item.path) }.getOrNull()
+            } else null
+            val restoredLyricsOffset = savedPref?.lyricsOffsetMs?.coerceIn(-10_000L, 10_000L) ?: 0L
             timeline.onTrackChanged(item?.duration ?: 0L, hostPositionMs)
             timeline.onIsPlayingChanged(hostIsPlaying)
             var applied = false
@@ -1153,9 +1425,13 @@ class KtvEngine : AutoCloseable {
                         coverBytes = null,
                         lyrics = spwLyrics,
                         durationMs = item?.duration ?: 0L,
+                        lyricsOffsetMs = restoredLyricsOffset,
+                        pitchSemitones = 0f,
                         isPlaying = hostIsPlaying,
                         hasPairedInstrumental = AccompanimentMatcher.findPairedInstrumental(item?.path) != null,
-                        finishedScoreSummary = null
+                        finishedScoreSummary = null,
+                        autoAdvanceRemainingSec = null,
+                        canSkipIntro = false
                     )
                 }
             }
@@ -1238,16 +1514,21 @@ class KtvEngine : AutoCloseable {
 
     private fun extractMelodyAsync(path: Path, expectedGen: Long) {
         melodyJob?.cancel()
-        scorer.setReferenceTrack(null)
+        stemMelodyJob?.cancel()
+        scorer.setReferenceTrack(null, isIsolatedStem = false)
         melodyJob = scope.launch(Dispatchers.Default) {
             try {
                 runCatching { lyricsJob?.join() }
                 if (!isActive || trackGeneration.get() != expectedGen) return@launch
+                if (scorer.hasIsolatedReferenceTrack()) return@launch
                 val track = ReferenceMelodyExtractor.extract(path, _uiState.value.lyrics)
-                if (isActive && trackGeneration.get() == expectedGen && _uiState.value.activeTrack?.path == path.toString()) {
-                    // Only install if stems callback didn't already supply a pure isolated vocal track
+                if (isActive &&
+                    trackGeneration.get() == expectedGen &&
+                    _uiState.value.activeTrack?.path == path.toString() &&
+                    !scorer.hasIsolatedReferenceTrack()
+                ) {
                     if (track != null) {
-                        scorer.setReferenceTrack(track)
+                        scorer.setReferenceTrack(track, isIsolatedStem = false)
                     }
                 }
             } catch (ce: CancellationException) {
@@ -1270,6 +1551,7 @@ class KtvEngine : AutoCloseable {
         stageTickerJob?.cancel()
         hostPollJob?.cancel()
         melodyJob?.cancel()
+        stemMelodyJob?.cancel()
         lyricsJob?.cancel()
         libraryIndex.clear()
         scorer.close()

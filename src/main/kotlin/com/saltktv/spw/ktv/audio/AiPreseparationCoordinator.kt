@@ -6,6 +6,9 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.thread
 import kotlin.concurrent.withLock
@@ -66,6 +69,7 @@ internal class AiPreseparationCoordinator(
 
     private val partialLock = Any()
     private var partialJob: QueuedPartialJob? = null
+    private val failedPaths = ConcurrentHashMap<String, Int>()
 
     private val _state = MutableStateFlow(PreseparationState(enabled = true))
     val state: StateFlow<PreseparationState> = _state.asStateFlow()
@@ -83,12 +87,30 @@ internal class AiPreseparationCoordinator(
     fun setEnabled(enable: Boolean) {
         if (enabled == enable) return
         enabled = enable
+        if (!enable) {
+            synchronized(partialLock) {
+                partialJob?.handedOff?.set(true)
+                partialJob = null
+            }
+        }
         refreshQueueStatesSnapshot()
         notifyWorkAvailable()
     }
 
     fun updateQueue(entries: List<Pair<String, String>>) {
-        queuedEntries = entries.toList()
+        val copy = entries.toList()
+        if (copy != queuedEntries) {
+            failedPaths.clear()
+        }
+        queuedEntries = copy
+        val queuedNorm = copy.mapNotNull { runCatching { Path.of(it.first).toAbsolutePath().normalize() }.getOrNull() }.toSet()
+        synchronized(partialLock) {
+            val job = partialJob
+            if (job != null && job.path.toAbsolutePath().normalize() !in queuedNorm) {
+                job.handedOff.set(true)
+                partialJob = null
+            }
+        }
         refreshQueueStatesSnapshot()
         notifyWorkAvailable()
     }
@@ -104,6 +126,7 @@ internal class AiPreseparationCoordinator(
         synchronized(partialLock) {
             val job = partialJob ?: return null
             if (job.path.toAbsolutePath().normalize() != norm) return null
+            if (!job.handedOff.compareAndSet(false, true)) return null
             partialJob = null
             return PartialSeparationData(
                 path = job.path,
@@ -157,6 +180,7 @@ internal class AiPreseparationCoordinator(
         for ((rawPath, _) in snapshotQueue) {
             if (statuses.containsKey(rawPath)) continue
             val path = runCatching { Path.of(rawPath) }.getOrNull()
+            val failCount = path?.let { failedPaths[normKey(it)] ?: 0 } ?: 0
             when {
                 path == null -> Unit
                 AccompanimentMatcher.findPairedInstrumental(rawPath) != null -> {
@@ -166,6 +190,10 @@ internal class AiPreseparationCoordinator(
                 MdxVocalSeparator.hasCachedInstrumental(path) -> {
                     statuses[rawPath] = TrackAiStatus.CACHED
                     progresses[rawPath] = 1f
+                }
+                failCount >= MAX_RETRIES -> {
+                    statuses[rawPath] = TrackAiStatus.ON_DEMAND
+                    progresses[rawPath] = 0f
                 }
                 rawPath == processingPath -> {
                     statuses[rawPath] = TrackAiStatus.PROCESSING
@@ -207,17 +235,18 @@ internal class AiPreseparationCoordinator(
             }
 
             if (presepOn) {
-                val nextTarget = findNextQueuedTarget()
+                val mdxReady = mdxProvider() != null
+                val nextTarget = if (mdxReady) findNextQueuedTarget() else null
                 if (nextTarget != null) {
                     processQueuedTargetOneBlock(nextTarget.first, nextTarget.second)
                     workLock.withLock {
-                        if (!closed) workCond.await(80L, java.util.concurrent.TimeUnit.MILLISECONDS)
+                        if (!closed) workCond.await(80L, TimeUnit.MILLISECONDS)
                     }
                     continue
                 }
             }
 
-            // Nothing pending right now; update snapshot to idle and wait for signal
+            // Nothing pending right now (or mdxProvider unavailable); update snapshot to idle and park
             refreshQueueStatesSnapshot(processingPath = null, processingTitle = null, processingProgress = 0f)
             workLock.withLock {
                 if (!closed && !hasPendingWork()) {
@@ -230,9 +259,9 @@ internal class AiPreseparationCoordinator(
     private fun hasPendingWork(): Boolean {
         val activeSession = activeSessionSupplier()
         if (activeSession != null && activeSession.needsAiSeparation(enabled, isAiRequestedForActiveMix())) {
-            return true
+            return mdxProvider() != null
         }
-        if (enabled && findNextQueuedTarget() != null) {
+        if (enabled && mdxProvider() != null && findNextQueuedTarget() != null) {
             return true
         }
         return false
@@ -282,10 +311,29 @@ internal class AiPreseparationCoordinator(
         }
     }
 
+    private fun normKey(path: Path): String = path.toAbsolutePath().normalize().toString()
+
+    private fun recordFailure(path: Path) {
+        val key = normKey(path)
+        val count = failedPaths.merge(key, 1, Int::plus) ?: 1
+        if (count >= MAX_RETRIES) {
+            val norm = path.toAbsolutePath().normalize()
+            synchronized(partialLock) {
+                val job = partialJob
+                if (job != null && job.path.toAbsolutePath().normalize() == norm) {
+                    job.handedOff.set(true)
+                    partialJob = null
+                }
+            }
+            refreshQueueStatesSnapshot(processingPath = null, processingTitle = null, processingProgress = 0f)
+        }
+    }
+
     private fun findNextQueuedTarget(): Pair<Path, String>? {
         val snapshot = queuedEntries
         for ((rawPath, title) in snapshot) {
             val path = runCatching { Path.of(rawPath) }.getOrNull() ?: continue
+            if ((failedPaths[normKey(path)] ?: 0) >= MAX_RETRIES) continue
             if (!Files.isRegularFile(path)) continue
             if (AccompanimentMatcher.findPairedInstrumental(rawPath) != null) continue
             if (MdxVocalSeparator.hasCachedInstrumental(path)) continue
@@ -295,22 +343,33 @@ internal class AiPreseparationCoordinator(
     }
 
     private fun processQueuedTargetOneBlock(targetPath: Path, title: String) {
-        val mdx = mdxProvider() ?: return
+        val mdx = mdxProvider()
+        if (mdx == null) {
+            workLock.withLock {
+                if (!closed) workCond.await(500L, TimeUnit.MILLISECONDS)
+            }
+            return
+        }
         if (closed || mdx.closed) return
 
         val normTarget = targetPath.toAbsolutePath().normalize()
         var job = synchronized(partialLock) {
-            partialJob?.takeIf { it.path.toAbsolutePath().normalize() == normTarget }
+            partialJob?.takeIf { !it.handedOff.get() && it.path.toAbsolutePath().normalize() == normTarget }
         }
 
         if (job == null) {
             val pcm = runCatching { pcmDecoder(targetPath) }.getOrNull()
-            if (pcm == null || pcm.isEmpty() || closed) {
+            if (pcm == null || pcm.isEmpty()) {
+                if (!closed) recordFailure(targetPath)
                 return
             }
+            if (closed) return
             val totalFrames = pcm.size / 2
             val blkCount = MdxVocalSeparator.blockCountFor(totalFrames)
-            if (blkCount <= 0) return
+            if (blkCount <= 0) {
+                recordFailure(targetPath)
+                return
+            }
             val created = QueuedPartialJob(
                 path = targetPath,
                 title = title,
@@ -331,28 +390,57 @@ internal class AiPreseparationCoordinator(
             return
         }
 
-        val blkIdx = job.nextBlockIndex()
+        val blkIdx: Int
+        val initialProgress: Float
+        synchronized(partialLock) {
+            if (job.handedOff.get()) return
+            blkIdx = job.nextBlockIndex()
+            initialProgress = job.progress()
+        }
+
         if (blkIdx >= 0) {
-            refreshQueueStatesSnapshot(targetPath.toString(), title, job.progress())
-            runCatching {
-                mdx.separateBlockInto(blkIdx, job.origPcm, job.instBuf, job.totalFrames)
-            }.onFailure {
+            refreshQueueStatesSnapshot(targetPath.toString(), title, initialProgress)
+            val ok = runCatching {
+                val prevReady = blkIdx > 0 && synchronized(partialLock) { job.blockReady[blkIdx - 1] }
+                val nextReady = blkIdx + 1 < job.blockReady.size && synchronized(partialLock) { job.blockReady[blkIdx + 1] }
+                mdx.separateBlockInto(
+                    blockIndex = blkIdx,
+                    origInterleaved = job.origPcm,
+                    instInterleaved = job.instBuf,
+                    totalFrames = job.totalFrames,
+                    prevBlockReady = prevReady,
+                    nextBlockReady = nextReady
+                )
+            }.isSuccess
+            if (!ok) {
+                if (!closed) recordFailure(targetPath)
                 return
             }
             if (closed || mdx.closed) return
-            job.markDone(blkIdx)
         }
 
-        if (job.doneCount >= job.blockReady.size) {
+        val completedAll: Boolean
+        val progressNow: Float
+        synchronized(partialLock) {
+            if (job.handedOff.get()) return
+            if (blkIdx >= 0) {
+                job.markDone(blkIdx)
+            }
+            completedAll = job.doneCount >= job.blockReady.size
+            progressNow = job.progress()
+        }
+
+        if (completedAll) {
             MdxVocalSeparator.saveCachedInstrumentalSync(targetPath, job.totalFrames, job.instBuf)
             synchronized(partialLock) {
                 if (partialJob === job) {
                     partialJob = null
                 }
             }
+            failedPaths.remove(normKey(targetPath))
             refreshQueueStatesSnapshot(processingPath = null, processingTitle = null, processingProgress = 0f)
         } else {
-            refreshQueueStatesSnapshot(targetPath.toString(), title, job.progress())
+            refreshQueueStatesSnapshot(targetPath.toString(), title, progressNow)
         }
     }
 
@@ -364,6 +452,7 @@ internal class AiPreseparationCoordinator(
             runCatching { workerThread.join(5000L) }
         }
         synchronized(partialLock) {
+            partialJob?.handedOff?.set(true)
             partialJob = null
         }
     }
@@ -376,6 +465,8 @@ internal class AiPreseparationCoordinator(
         val instBuf: ShortArray,
         val blockReady: BooleanArray
     ) {
+        val handedOff = AtomicBoolean(false)
+
         var doneCount: Int = 0
             private set
 
@@ -396,5 +487,9 @@ internal class AiPreseparationCoordinator(
         fun progress(): Float {
             return if (blockReady.isNotEmpty()) (doneCount.toFloat() / blockReady.size.toFloat()).coerceIn(0f, 1f) else 0f
         }
+    }
+
+    private companion object {
+        const val MAX_RETRIES = 2
     }
 }

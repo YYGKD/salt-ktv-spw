@@ -100,7 +100,8 @@ class YinPitchDetector(
             val s2 = yinBuffer[tauEstimate + 1]
             val denom = 2f * (2f * s1 - s2 - s0)
             if (kotlin.math.abs(denom) > 1e-6f) {
-                tauEstimate + (s2 - s0) / denom
+                val delta = ((s2 - s0) / denom).coerceIn(-1f, 1f)
+                tauEstimate + delta
             } else {
                 tauEstimate.toFloat()
             }
@@ -124,10 +125,13 @@ class YinPitchDetector(
         }
 
         fun octaveFoldedSemitoneDiff(userMidi: Float, targetMidi: Float): Float {
-            var diff = (userMidi - targetMidi) % 12f
-            if (diff > 6f) diff -= 12f
-            if (diff < -6f) diff += 12f
-            return diff
+            val raw = userMidi - targetMidi
+            val plus = raw + 12f
+            val minus = raw - 12f
+            var best = raw
+            if (kotlin.math.abs(plus) < kotlin.math.abs(best)) best = plus
+            if (kotlin.math.abs(minus) < kotlin.math.abs(best)) best = minus
+            return best
         }
 
         fun foldToNearestOctave(userMidi: Float, targetMidi: Float): Float {

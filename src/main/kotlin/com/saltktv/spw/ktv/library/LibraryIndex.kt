@@ -38,8 +38,10 @@ class LibraryIndex(
     private val _state = MutableStateFlow(LibraryState())
     val state: StateFlow<LibraryState> = _state.asStateFlow()
 
-    private val tracksById = ConcurrentHashMap<String, MediaItem>()
-    private val tracksByPath = ConcurrentHashMap<String, MediaItem>()
+    @Volatile
+    private var tracksById: ConcurrentHashMap<String, MediaItem> = ConcurrentHashMap()
+    @Volatile
+    private var tracksByPath: ConcurrentHashMap<String, MediaItem> = ConcurrentHashMap()
 
     private val coverCache: MutableMap<String, ByteArray> = Collections.synchronizedMap(
         object : LinkedHashMap<String, ByteArray>(64, 0.75f, true) {
@@ -80,17 +82,22 @@ class LibraryIndex(
                     if (page.isEmpty()) break
                     allItems.addAll(page)
                     if (page.size < pageSize) break
-                    afterId = page.last().id
+                    val nextId = page.last().id
+                    // Defensive guard: a buggy/duplicate cursor must never spin forever.
+                    if (nextId == afterId || nextId.isBlank()) break
+                    afterId = nextId
                 }
 
                 val collator = Collator.getInstance(Locale.CHINA).apply {
                     strength = Collator.PRIMARY
                 }
+                val newById = ConcurrentHashMap<String, MediaItem>(allItems.size)
+                val newByPath = ConcurrentHashMap<String, MediaItem>(allItems.size)
                 val indexed = allItems
                     .filter { it.path.isNotBlank() }
                     .map { item ->
-                        tracksById[item.id] = item
-                        tracksByPath[item.path] = item
+                        newById[item.id] = item
+                        newByPath[item.path] = item
                         IndexedTrack(
                             item = item,
                             titleInitials = PinyinSearch.toInitials(item.title),
@@ -109,6 +116,9 @@ class LibraryIndex(
                         if (artistCmp != 0) artistCmp else collator.compare(a.item.title.trim(), b.item.title.trim())
                     }
 
+                // Atomic swap so deleted tracks disappear from lookups immediately.
+                tracksById = newById
+                tracksByPath = newByPath
                 _state.value = LibraryState(
                     loading = false,
                     permissionGranted = true,
@@ -159,6 +169,23 @@ class LibraryIndex(
 
     fun findByPath(path: String): MediaItem? = tracksByPath[path]
 
+    /** Distinct artists sorted by track count (descending), for desktop artist filter chips. */
+    fun topArtists(limit: Int = 40): List<Pair<String, Int>> {
+        val counts = HashMap<String, Int>()
+        for (track in _state.value.tracks) {
+            val artist = track.item.artist.trim()
+            if (artist.isEmpty()) continue
+            counts[artist] = (counts[artist] ?: 0) + 1
+        }
+        return counts.entries
+            .sortedWith(
+                compareByDescending<Map.Entry<String, Int>> { it.value }
+                    .thenBy { it.key }
+            )
+            .take(limit.coerceAtLeast(0))
+            .map { it.key to it.value }
+    }
+
     fun loadCoverAsync(trackId: String, onLoaded: (ByteArray?) -> Unit) {
         if (trackId.isBlank()) {
             onLoaded(null)
@@ -192,5 +219,7 @@ class LibraryIndex(
         refreshJob?.cancel()
         refreshJob = null
         coverCache.clear()
+        tracksById = ConcurrentHashMap()
+        tracksByPath = ConcurrentHashMap()
     }
 }

@@ -10,6 +10,7 @@ import androidx.compose.runtime.State
 import androidx.compose.runtime.currentComposer
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
 import com.xuncorp.spw.workshop.api.hook.ComposableHook
 import com.xuncorp.spw.workshop.api.hook.MethodHook
@@ -278,6 +279,16 @@ internal class NativeGlassHook(
 /**
  * Wraps the embedded KTV stage above SPW's MainSurface while blocking unconsumed pointer events
  * from bleeding down into hidden SPW controls or sidebar overlays underneath.
+ *
+ * Important for Compose 1.13+ (SPW 1.20.0+):
+ * - Sibling blocking against MainSurface underneath is already handled by having a pointerInput
+ *   node on this overlay Box (sharePointerInputWithSiblings defaults to false).
+ * - Never consume PointerEventPass.Final (which runs top-down, parent before child) or Move
+ *   events: Compose 1.13's ClickableNode checks checkForCancellation() during Final and cancels
+ *   any in-flight click (such as after desktop requestFocus-on-click) if any non-down change is
+ *   consumed.
+ * - Consuming only unconsumed Press/Release/Scroll during PointerEventPass.Main (bottom-up,
+ *   after all children) keeps ancestors isolated without cancelling child clicks or drags.
  */
 @Composable
 internal fun EmbeddedPointerBoundary(
@@ -289,8 +300,19 @@ internal fun EmbeddedPointerBoundary(
             .pointerInput(Unit) {
                 awaitPointerEventScope {
                     while (true) {
-                        val event = awaitPointerEvent(PointerEventPass.Final)
-                        event.changes.forEach { it.consume() }
+                        val event = awaitPointerEvent(PointerEventPass.Main)
+                        when (event.type) {
+                            PointerEventType.Press,
+                            PointerEventType.Release,
+                            PointerEventType.Scroll -> {
+                                event.changes.forEach { change ->
+                                    if (!change.isConsumed) {
+                                        change.consume()
+                                    }
+                                }
+                            }
+                            else -> Unit
+                        }
                     }
                 }
             }

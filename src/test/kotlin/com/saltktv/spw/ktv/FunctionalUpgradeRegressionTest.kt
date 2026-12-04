@@ -2,6 +2,7 @@ package com.saltktv.spw.ktv
 
 import com.saltktv.spw.ktv.audio.AccompanimentMatcher
 import com.saltktv.spw.ktv.audio.AccompanimentMode
+import com.saltktv.spw.ktv.hostui.HostUiDiscovery
 import com.saltktv.spw.ktv.library.KtvQueueManager
 import com.saltktv.spw.ktv.library.PinyinSearch
 import com.saltktv.spw.ktv.library.SongPrefsStore
@@ -322,5 +323,91 @@ class FunctionalUpgradeRegressionTest {
         buf.put("data".toByteArray(StandardCharsets.US_ASCII))
         buf.putInt(dataSize)
         Files.write(path, buf.array())
+    }
+
+    @Test
+    fun hostUiDiscoverySupportsSpw120VarargAndLegacySingleCompositionLocalProvider() {
+        val singleDesc = "(Landroidx/compose/runtime/ProvidedValue;Lkotlin/jvm/functions/Function2;Landroidx/compose/runtime/Composer;I)V"
+        val varargDesc = "([Landroidx/compose/runtime/ProvidedValue;Lkotlin/jvm/functions/Function2;Landroidx/compose/runtime/Composer;I)V"
+        for (providerDesc in listOf(singleDesc, varargDesc)) {
+            val dir = Files.createTempDirectory("saltktv-spw120-disc")
+            try {
+                val cf = java.lang.classfile.ClassFile.of(java.lang.classfile.ClassFile.StackMapsOption.DROP_STACK_MAPS)
+                val sidebarOwner = java.lang.constant.ClassDesc.of("test.host.SidebarKt")
+                val rowOwner = java.lang.constant.ClassDesc.of("test.host.SidebarRowKt")
+                val itemOwner = java.lang.constant.ClassDesc.of("test.host.RouteItem")
+                val lazyCallerOwner = java.lang.constant.ClassDesc.of("test.host.SidebarLazyCaller")
+                val rowDesc = java.lang.constant.MethodTypeDesc.ofDescriptor(
+                    "(Ljava/lang/String;ZLandroidx/compose/ui/Modifier;ZLandroidx/compose/ui/Modifier;Landroidx/compose/ui/graphics/Color;Ltest/host/Metrics;Lkotlin/jvm/functions/Function3;Landroidx/compose/runtime/Composer;II)V"
+                )
+                val routeRowDesc = java.lang.constant.MethodTypeDesc.ofDescriptor(
+                    "(Ltest/host/RouteItem;Landroidx/compose/runtime/Composer;I)V"
+                )
+
+                val rowBytes = cf.build(rowOwner) { cb ->
+                    cb.withMethodBody("row", rowDesc, java.lang.classfile.ClassFile.ACC_PUBLIC or java.lang.classfile.ClassFile.ACC_STATIC) { cob ->
+                        cob.return_()
+                    }
+                }
+                val sidebarBytes = cf.build(sidebarOwner) { cb ->
+                    cb.withMethodBody(
+                        "Sidebar",
+                        java.lang.constant.MethodTypeDesc.ofDescriptor("(Landroidx/compose/runtime/Composer;I)V"),
+                        java.lang.classfile.ClassFile.ACC_PUBLIC or java.lang.classfile.ClassFile.ACC_STATIC
+                    ) { cob ->
+                        cob.invokestatic(
+                            java.lang.constant.ClassDesc.of("androidx.compose.runtime.CompositionLocalKt"),
+                            "CompositionLocalProvider",
+                            java.lang.constant.MethodTypeDesc.ofDescriptor(providerDesc)
+                        )
+                        cob.return_()
+                    }
+                    cb.withMethodBody("routeRow", routeRowDesc, java.lang.classfile.ClassFile.ACC_PRIVATE or java.lang.classfile.ClassFile.ACC_STATIC) { cob ->
+                        cob.invokevirtual(
+                            itemOwner,
+                            "getRoute",
+                            java.lang.constant.MethodTypeDesc.ofDescriptor("()Lcom/xuncorp/voxzen/ui/navigation/ScreenRoute;")
+                        )
+                        cob.invokestatic(
+                            java.lang.constant.ClassDesc.of("org.jetbrains.compose.resources.StringResourcesKt"),
+                            "stringResource",
+                            java.lang.constant.MethodTypeDesc.ofDescriptor("(Ljava/lang/Object;Landroidx/compose/runtime/Composer;I)Ljava/lang/String;")
+                        )
+                        cob.invokestatic(rowOwner, "row", rowDesc)
+                        cob.return_()
+                    }
+                    cb.withMethodBody("accessRouteRow", routeRowDesc, java.lang.classfile.ClassFile.ACC_PUBLIC or java.lang.classfile.ClassFile.ACC_STATIC) { cob ->
+                        cob.invokestatic(sidebarOwner, "routeRow", routeRowDesc)
+                        cob.return_()
+                    }
+                }
+                val lazyCallerBytes = cf.build(lazyCallerOwner) { cb ->
+                    cb.withMethodBody(
+                        "invoke",
+                        java.lang.constant.MethodTypeDesc.ofDescriptor("(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"),
+                        java.lang.classfile.ClassFile.ACC_PUBLIC
+                    ) { cob ->
+                        cob.invokestatic(sidebarOwner, "accessRouteRow", routeRowDesc)
+                        cob.aconst_null()
+                        cob.areturn()
+                    }
+                }
+
+                Files.createDirectories(dir.resolve("test/host"))
+                Files.write(dir.resolve("test/host/SidebarRowKt.class"), rowBytes)
+                Files.write(dir.resolve("test/host/SidebarKt.class"), sidebarBytes)
+                Files.write(dir.resolve("test/host/SidebarLazyCaller.class"), lazyCallerBytes)
+
+                val targets = HostUiDiscovery.discover(dir)
+                assertEquals("test/host/SidebarKt", targets.sidebar.entry.target.owner)
+                assertEquals("accessRouteRow", targets.sidebar.entry.target.name)
+                assertEquals("test/host/SidebarLazyCaller", targets.sidebar.entry.callerOwner)
+                assertEquals("test/host/SidebarRowKt", targets.sidebar.control.owner)
+                assertEquals("getRoute", targets.sidebar.routeGetter.name)
+                assertEquals(providerDesc, targets.sidebar.style.target.descriptor)
+            } finally {
+                dir.toFile().deleteRecursively()
+            }
+        }
     }
 }

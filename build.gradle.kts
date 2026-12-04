@@ -9,11 +9,11 @@ plugins {
     alias(libs.plugins.kotlin.jvm)
     alias(libs.plugins.jetbrains.compose)
     alias(libs.plugins.compose.compiler)
-    id("com.xuncorp.spw.workshop") version "0.1.0-dev23"
+    id("com.xuncorp.spw.workshop") version "0.1.0-dev25"
 }
 
 group = "com.saltktv.spw.ktv"
-version = "1.2.8"
+version = "1.2.9"
 
 java {
     sourceCompatibility = JavaVersion.VERSION_25

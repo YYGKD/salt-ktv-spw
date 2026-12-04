@@ -279,17 +279,17 @@ object HostUiDiscovery {
             "sidebar lazy-item caller"
         )
         val entrySite = HostSiteKey(accessor.method, lazyCaller)
-        val styleProvider = unique(
-            bodies.filter { it.method.owner == routeRow.method.owner }
-                .flatMap { it.calls }
-                .filter {
-                    it.owner == "androidx/compose/runtime/CompositionLocalKt" &&
-                        it.name == "CompositionLocalProvider" &&
-                        it.descriptor == "(Landroidx/compose/runtime/ProvidedValue;Lkotlin/jvm/functions/Function2;Landroidx/compose/runtime/Composer;I)V"
-                }
-                .distinct(),
-            "sidebar style provider"
-        )
+        val styleProviders = bodies.filter { it.method.owner == routeRow.method.owner }
+            .flatMap { it.calls }
+            .filter {
+                it.owner == "androidx/compose/runtime/CompositionLocalKt" &&
+                    it.name == "CompositionLocalProvider" &&
+                    (it.descriptor == "(Landroidx/compose/runtime/ProvidedValue;Lkotlin/jvm/functions/Function2;Landroidx/compose/runtime/Composer;I)V" ||
+                        it.descriptor == "([Landroidx/compose/runtime/ProvidedValue;Lkotlin/jvm/functions/Function2;Landroidx/compose/runtime/Composer;I)V")
+            }
+            .distinct()
+        check(styleProviders.isNotEmpty()) { "sidebar style provider: expected at least 1 match, found 0" }
+        val styleProvider = styleProviders.first()
         val styleSite = HostSiteKey(styleProvider, routeRow.method.owner)
         val rowControl = unique(routeRow.calls.filter(::isSidebarRow).distinct(), "sidebar row control")
 

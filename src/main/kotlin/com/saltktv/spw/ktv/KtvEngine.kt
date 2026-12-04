@@ -155,6 +155,9 @@ class KtvEngine : AutoCloseable {
     private var hostIsPlaying: Boolean = false
 
     @Volatile
+    private var hostIsPlayingAuthoritative: Boolean = false
+
+    @Volatile
     private var hostPositionMs: Long = 0L
 
     private val trackGeneration = AtomicLong(0L)
@@ -351,6 +354,7 @@ class KtvEngine : AutoCloseable {
         }
         runCatching { WorkshopApi.playback.pause() }
         hostIsPlaying = false
+        hostIsPlayingAuthoritative = true
         val state = _uiState.value
         if (state.mode == KtvEngineMode.FOLLOW_SPW) {
             timeline.onIsPlayingChanged(false)
@@ -635,6 +639,7 @@ class KtvEngine : AutoCloseable {
     }
 
     fun onHostIsPlayingChanged(isPlaying: Boolean) {
+        hostIsPlayingAuthoritative = true
         hostIsPlaying = isPlaying
         if (_uiState.value.mode == KtvEngineMode.FOLLOW_SPW) {
             timeline.onIsPlayingChanged(isPlaying)
@@ -1094,6 +1099,7 @@ class KtvEngine : AutoCloseable {
 
         runCatching { WorkshopApi.playback.pause() }
         hostIsPlaying = false
+        hostIsPlayingAuthoritative = true
         queueManager.setCurrentDirect(item, requestedBy)
         scorer.resetSongScoring()
         stagePlayer.stopAndReleaseStream()
@@ -1373,6 +1379,20 @@ class KtvEngine : AutoCloseable {
     private fun syncHostCurrentSnapshot() {
         val prevPath = _uiState.value.activeTrack?.path
         val current = resolveCurrentHostMediaItem()
+        if (!hostIsPlayingAuthoritative) {
+            // SPW 1.20.0+ (spw-workshop-api 0.1.0-dev24+) exposes WorkshopApi.playback.isPlaying()
+            // so plugins enabled mid-playback see the initial state; guard against racing callbacks.
+            val polledPlaying = runCatching { WorkshopApi.playback.isPlaying() }.getOrNull()
+            if (polledPlaying != null && !hostIsPlayingAuthoritative) {
+                hostIsPlaying = polledPlaying
+                if (_uiState.value.mode == KtvEngineMode.FOLLOW_SPW) {
+                    timeline.onIsPlayingChanged(polledPlaying)
+                    _uiState.update { cur ->
+                        if (cur.mode != KtvEngineMode.FOLLOW_SPW) cur else cur.copy(isPlaying = polledPlaying)
+                    }
+                }
+            }
+        }
         val spwLyrics = runCatching {
             KaraokeLyrics.fromSpwLyricsLines(WorkshopApi.playback.getLyricsLines())
         }.getOrDefault(KaraokeLyrics.EMPTY)
